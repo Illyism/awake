@@ -208,7 +208,7 @@ restore_lid() {
 }
 
 # Optional user hook (~/.config/awake/on-sleep): called with `idle` or `sleep`
-# when closing the lid, pausing, or restoring sleep (e.g. to unmount encrypted volumes).
+# `idle` on lid close or session end (never on battery/thermal stops); `sleep` on real system sleep.
 run_sleep_hook() {
   local mode="${1:-idle}"
   local hook="$HOME/.config/awake/on-sleep"
@@ -360,7 +360,7 @@ watch_caffeinate() {
           else
             notify "Stopped${reason:+: $reason}, but lid sleep is still off. Run: asleep"
           fi
-          run_sleep_hook sleep
+          [[ $reason == (battery|lid closed and)* ]] || run_sleep_hook idle
           exit 0
         fi
 
@@ -374,7 +374,6 @@ watch_caffeinate() {
         else
           notify "Paused: $reason, but lid sleep is still off. Run: asleep"
         fi
-        run_sleep_hook sleep
         reload_control
       fi
 

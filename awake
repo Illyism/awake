@@ -33,6 +33,10 @@ MIN_BATTERY_LID=${AWAKE_MIN_BATTERY_LID:-10}
 # (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping).
 MAX_BATT_TEMP_LID=${AWAKE_MAX_BATT_TEMP_LID:-40}
 MAX_THERMAL_LID=${AWAKE_MAX_THERMAL_LID:-1}
+# Lock loginwindow after this many idle seconds while awake (0 to disable).
+# Keeps caffeinate -d active so Wi-Fi and background tasks stay up, and skips
+# locking while another app (video or call) holds a display-sleep assertion.
+LOCK_IDLE_SECS=${AWAKE_LOCK_IDLE:-600}
 
 write_atomic() {
   local dest="$1" val="$2" tmp="$1.tmp.$$"
@@ -123,7 +127,7 @@ awake_app_bin() {
   return 1
 }
 
-# Lock loginwindow on lid close without sleeping the display or Wi-Fi.
+# Lock loginwindow on lid close or idle without sleeping the display or Wi-Fi.
 lock_screen() {
   console_locked && return 0
   local bin
@@ -132,6 +136,24 @@ lock_screen() {
   elif xcode-select -p >/dev/null 2>&1; then
     /usr/bin/python3 -c 'import ctypes; ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/login").SACLockScreenImmediate()' </dev/null >/dev/null 2>&1 || true
   fi
+}
+
+hid_idle_secs() {
+  local ns
+  ns=$(ioreg -c IOHIDSystem -d 4 2>/dev/null | awk '/"HIDIdleTime" = [0-9]+/ { print $NF; exit }')
+  [[ $ns == <-> ]] || return 1
+  print $(( ns / 1000000000 ))
+}
+
+other_display_assertion() {
+  local own_pid="$1"
+  $PMSET -g assertions 2>/dev/null | awk -v own="$own_pid" '
+    /(PreventUserIdleDisplaySleep|NoDisplaySleepAssertion)/ && match($0, /pid ([0-9]+)/) {
+      p = substr($0, RSTART + 4, RLENGTH - 4)
+      if (p != own) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  '
 }
 
 battery_temp_c() {
@@ -312,7 +334,7 @@ watch_caffeinate() {
   fi
   (
     trap 'exit 0' TERM INT
-    local n=0 hot=0 calm=0 closed=0 was_closed=0 reason="" cand="" stamp="" rem=0
+    local n=0 hot=0 calm=0 closed=0 was_closed=0 idle_s=0 reason="" cand="" stamp="" rem=0
     lid_closed && was_closed=1
     while true; do
       # Phase 1: Monitor active caffeinate
@@ -333,6 +355,11 @@ watch_caffeinate() {
           fi
           was_closed=$closed
           if (( ++n % 15 == 0 )); then
+            if (( LOCK_IDLE_SECS > 0 )) && ! console_locked; then
+              if idle_s=$(hid_idle_secs) && (( idle_s >= LOCK_IDLE_SECS )) && ! other_display_assertion "$pid"; then
+                lock_screen
+              fi
+            fi
             if ! sleep_disabled && ! pmset_disablesleep 1 0; then
               reason="lid sleep was re-enabled" can_resume=0
               kill "$pid" 2>/dev/null

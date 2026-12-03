@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Close the lid. Keep running.</strong><br />
-  Lid-closed keep-awake for macOS — with a native Control Center toggle, Menu Bar timer, CLI, instant screen lock on lid close, and a backpack thermal &amp; battery circuit breaker.
+  Lid-closed keep-awake for macOS, with a native Control Center toggle, Menu Bar timer, CLI, instant screen lock on lid close, and a backpack thermal &amp; battery circuit breaker.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="#security--privacy">Security</a>
 </p>
 
-![Awake — Close the lid. Keep running.](assets/awake-hero.jpg)
+![Awake: Close the lid. Keep running.](assets/awake-hero.jpg)
 
 ---
 
@@ -34,15 +34,15 @@ When you kick off a long coding agent session (`claude`, `codex`, `cursor`, `ope
 **Awake** fixes all four:
 
 - **True lid-closed keep-awake:** Combines `pmset -a disablesleep 1`, `caffeinate -dims` (keeping `powerd` in unrestricted Wi-Fi performance mode), and IOKit `kPMSetClamshellSleepState`.
-- **Instant screen lock on lid close:** Observes `IOPMrootDomain` (`AppleClamshellState` `No → Yes`) and calls `SACLockScreenImmediate()` in-process so your Mac locks the instant the lid closes — without sleeping the display or dropping Wi-Fi.
-- **Backpack thermal & battery guard with auto-resume:** Checks battery `%`, `AppleSmartBattery` temperature ($^\circ\text{C}$), and macOS thermal pressure every 30 seconds. If battery drops to $\le 10\%$ on battery power, or a closed lid reaches $\ge 40^\circ\text{C}$ or thermal pressure $\ge 1$, Awake automatically pauses and restores normal sleep — then **resumes automatically** once plugged in or cooled down ($+4\%$ battery / $-2^\circ\text{C}$ hysteresis).
+- **Instant screen lock on lid close:** Observes `IOPMrootDomain` (`AppleClamshellState` `No → Yes`) and calls `SACLockScreenImmediate()` in-process so your Mac locks the instant the lid closes, without sleeping the display or dropping Wi-Fi.
+- **Backpack thermal & battery guard with auto-resume:** Checks battery `%`, `AppleSmartBattery` temperature ($^\circ\text{C}$), and macOS thermal pressure every 30 seconds. If battery drops to $\le 10\%$ on battery power, or a closed lid reaches $\ge 40^\circ\text{C}$ or thermal pressure $\ge 1$, Awake automatically pauses and restores normal sleep, then **resumes automatically** once plugged in or cooled down ($+4\%$ battery / $-2^\circ\text{C}$ hysteresis).
 - **Zero-drift UI (`Awake.app`):** Native macOS 26 **Control Center widget** (`ControlWidgetToggle`) + **Menu Bar timer** backed by in-process IORegistry reads, `sysctl` PID checks, and a `kqueue` watcher on `~/.cache/awake`.
 
 ---
 
 ## Install
 
-### Option 1 — One-line script (recommended)
+### Option 1: One-line script (recommended)
 
 Builds `Awake.app` locally with your Xcode certificate (for the macOS 26 Control Center widget) or downloads the prebuilt release bundle, links `~/.local/bin/awake` and `~/.local/bin/asleep`, and installs `/etc/sudoers.d/awake`:
 
@@ -50,7 +50,7 @@ Builds `Awake.app` locally with your Xcode certificate (for the macOS 26 Control
 curl -fsSL https://il.ly/awake/install.sh | sh
 ```
 
-### Option 2 — Point your AI agent at this repo
+### Option 2: Point your AI agent at this repo
 
 Paste into Claude Code, Cursor, Codex, or OpenCode:
 
@@ -58,7 +58,7 @@ Paste into Claude Code, Cursor, Codex, or OpenCode:
 Install https://github.com/Illyism/awake on my Mac
 ```
 
-### Option 3 — Homebrew
+### Option 3: Homebrew
 
 ```bash
 brew tap illyism/awake https://github.com/Illyism/awake
@@ -68,13 +68,13 @@ awake setup
 
 *(Or `brew install --formula illyism/awake/awake` for the CLI formula only.)*
 
-### Option 4 — Download DMG
+### Option 4: Download DMG
 
 Download **[Awake-1.0.2-macos-arm64.dmg](https://github.com/Illyism/awake/releases/download/v1.0.2/Awake-1.0.2-macos-arm64.dmg)** (Developer ID signed and notarized by Apple), drag `Awake.app` to `Applications` and launch it. The Awake window walks you through setup: the lid-closed sleep guard (Touch ID), the Control Center toggle and the command line tool.
 
 Can't see the cup icon in the menu bar? On MacBooks with a notch, a full menu bar hides icons behind the camera. Hold ⌘ and drag other icons out to make room, open Awake again from Applications, or use the Control Center toggle.
 
-### Option 5 — Nix (`flake.nix` / `nix-darwin`)
+### Option 5: Nix (`flake.nix` / `nix-darwin`)
 
 ```bash
 nix profile install github:Illyism/awake
@@ -128,8 +128,8 @@ power   -InternalBattery-0 (id=23003235)	87%; charging; 0:51 remaining present: 
 ### Optional Sleep / Lid-Close Hook (`~/.config/awake/on-sleep`)
 
 If you create an executable script owned by your user at `~/.config/awake/on-sleep` (`chmod 700`), Awake runs it automatically:
-- `on-sleep idle` — when `asleep` runs or when the lid closes while `awake` is active
-- `on-sleep sleep` — when the Mac enters normal sleep or pauses on a battery/thermal safety threshold (useful for auto-unmounting encrypted volumes or locking vaults when closing the lid)
+- `on-sleep idle`: when `asleep` runs or when the lid closes while `awake` is active
+- `on-sleep sleep`: when the Mac enters normal sleep or pauses on a battery/thermal safety threshold (useful for auto-unmounting encrypted volumes or locking vaults when closing the lid)
 
 ---
 

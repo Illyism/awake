@@ -363,9 +363,11 @@ priv fn run_watcher_loop(
         }
         awake.sys.kqueue_delete_vnode(kq, dir_fd)
 
-        if !awake.sys.file_exists_regular(cfg.pid_file) {
-            awake.sys.unlink(cfg.until_file)
-            unlink_own_watch_file(cfg, self_pid)
+        if pid <= 0i32 {
+            if !awake.sys.file_exists_regular(cfg.pid_file) {
+                awake.sys.unlink(cfg.until_file)
+                unlink_own_watch_file(cfg, self_pid)
+            }
             return
         }
     }

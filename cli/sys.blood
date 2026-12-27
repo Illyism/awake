@@ -1,0 +1,283 @@
+/// Blood FFI declarations for native macOS IOKit, Darwin, Login.framework, and POSIX helpers.
+namespace awake.sys
+
+pub shareable extern service SysMac {
+    fn argv0_basename(mut out_buf: [u8]) -> u64 = "awake_sys_argv0_basename"
+    fn home_dir(mut out_buf: [u8]) -> u64 = "awake_sys_home_dir"
+    fn ensure_cache_dir(path: [u8]) -> i32 = "awake_sys_ensure_cache_dir"
+    fn write_atomic(path: [u8], data: [u8]) -> i32 = "awake_sys_write_atomic"
+    fn read_file_safe(path: [u8], mut out_buf: [u8]) -> i64 = "awake_sys_read_file_safe"
+    fn unlink(path: [u8]) -> i32 = "awake_sys_unlink"
+    fn file_exists_regular(path: [u8]) -> i32 = "awake_sys_file_exists_regular"
+    fn path_exists(path: [u8]) -> i32 = "awake_sys_path_exists"
+    fn is_trusted_exec(path: [u8], allow_symlink: i32) -> i32 = "awake_sys_is_trusted_exec"
+
+    fn lid_closed() -> i32 = "awake_sys_lid_closed"
+    fn sleep_disabled() -> i32 = "awake_sys_sleep_disabled"
+    fn set_clamshell_disabled(disabled: i32) -> i32 = "awake_sys_set_clamshell_disabled"
+    fn console_locked() -> i32 = "awake_sys_console_locked"
+    fn lock_screen() = "awake_sys_lock_screen"
+    fn hid_idle_secs() -> i64 = "awake_sys_hid_idle_secs"
+    fn battery_telemetry(mut out_vals: [i32]) -> i32 = "awake_sys_battery_telemetry"
+    fn thermal_pressure() -> i32 = "awake_sys_thermal_pressure"
+    fn other_display_assertion(own_pid: i32) -> i32 = "awake_sys_other_display_assertion"
+
+    fn getpid() -> i32 = "awake_sys_getpid"
+    fn epoch_secs() -> i64 = "awake_sys_epoch_secs"
+    fn format_stamp_now(mut out_buf: [u8]) -> u64 = "awake_sys_format_stamp_now"
+    fn pid_alive(pid: i32) -> i32 = "awake_sys_pid_alive"
+    fn is_caffeinate_pid(pid: i32) -> i32 = "awake_sys_is_caffeinate_pid"
+    fn kill_pid(pid: i32, wait_exit: i32) -> i32 = "awake_sys_kill_pid"
+
+    fn pmset_disablesleep(val: i32, allow_interactive: i32) -> i32 = "awake_sys_pmset_disablesleep"
+    fn pmset_batt_text(mut out_buf: [u8]) -> u64 = "awake_sys_pmset_batt_text"
+    fn spawn_caffeinate(secs: i64, watch_pid: i32) -> i32 = "awake_sys_spawn_caffeinate"
+    fn spawn_caffeinate_pulse() = "awake_sys_spawn_caffeinate_pulse"
+    fn daemonize() -> i32 = "awake_sys_daemonize"
+
+    fn install_term_handler() = "awake_sys_install_term_handler"
+    fn reset_term_handler() = "awake_sys_reset_term_handler"
+    fn term_requested() -> i32 = "awake_sys_term_requested"
+
+    fn kqueue_open() -> i32 = "awake_sys_kqueue_open"
+    fn open_evtonly(path: [u8]) -> i32 = "awake_sys_open_evtonly"
+    fn close_fd(fd: i32) = "awake_sys_close_fd"
+    fn kqueue_wait(kq: i32, watch_pid: i32, dir_fd: i32, timeout_ms: i32) -> i32 = "awake_sys_kqueue_wait"
+
+    fn run_hook(hook_path: [u8], mode: [u8]) -> i32 = "awake_sys_run_hook"
+    fn notify(msg: [u8]) = "awake_sys_notify"
+    fn reload_control() = "awake_sys_reload_control"
+    fn install_sudo_rule() -> i32 = "awake_sys_install_sudo_rule"
+    fn run_passthrough_cmd(packed_argv: [u8]) -> i32 = "awake_sys_run_passthrough_cmd"
+}
+
+@derive(Copy)
+pub struct BatteryTelemetry {
+    pub percent: i32
+    pub on_ac: bool
+    pub is_charging: bool
+    pub temp_c: i32
+    pub has_battery: bool
+}
+
+priv fn bytes_slice_to_str(s: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { b.push_byte(s[i]) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn argv0_basename() -> str needs { SysMac } {
+    let buf = Vec.filled<u8>(256u64, 0u8)
+    let n = SysMac.argv0_basename(mut buf)
+    if n == 0u64 { return "awake" }
+    let raw: [u8] = buf
+    bytes_slice_to_str(raw[0..n])
+}
+
+pub fn home_dir() -> str needs { SysMac } {
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let n = SysMac.home_dir(mut buf)
+    if n == 0u64 { return "" }
+    let raw: [u8] = buf
+    bytes_slice_to_str(raw[0..n])
+}
+
+pub fn ensure_cache_dir(path: str) -> i32 needs { SysMac } {
+    let raw: [u8] = path
+    SysMac.ensure_cache_dir(raw)
+}
+
+pub fn write_atomic(path: str, text: str) -> bool needs { SysMac } {
+    let p: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte('\n')
+    let d: [u8] = out
+    SysMac.write_atomic(p, d) == 0i32
+}
+
+pub fn read_trimmed(path: str) -> Option<str> needs { SysMac } {
+    let p: [u8] = path
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let n = SysMac.read_file_safe(p, mut buf)
+    if n < 0i64 { return .None }
+    let raw: [u8] = buf
+    .Some(bytes_slice_to_str(raw[0..n.to_u64()]).trim())
+}
+
+pub fn unlink(path: str) needs { SysMac } {
+    let p: [u8] = path
+    let _ = SysMac.unlink(p)
+}
+
+pub fn file_exists_regular(path: str) -> bool needs { SysMac } {
+    let p: [u8] = path
+    SysMac.file_exists_regular(p) != 0i32
+}
+
+pub fn lid_closed() -> bool needs { SysMac } {
+    SysMac.lid_closed() != 0i32
+}
+
+pub fn sleep_disabled() -> bool needs { SysMac } {
+    SysMac.sleep_disabled() != 0i32
+}
+
+pub fn set_clamshell_disabled(disabled: bool) needs { SysMac } {
+    let _ = SysMac.set_clamshell_disabled(if disabled { 1i32 } else { 0i32 })
+}
+
+pub fn console_locked() -> bool needs { SysMac } {
+    SysMac.console_locked() != 0i32
+}
+
+pub fn lock_screen() needs { SysMac } {
+    SysMac.lock_screen()
+}
+
+pub fn hid_idle_secs() -> Option<i64> needs { SysMac } {
+    let s = SysMac.hid_idle_secs()
+    if s < 0i64 { .None } else { .Some(s) }
+}
+
+pub fn battery_telemetry() -> BatteryTelemetry needs { SysMac } {
+    let vals = Vec.filled<i32>(5u64, 0i32)
+    let _ = SysMac.battery_telemetry(mut vals)
+    BatteryTelemetry {
+        percent: vals[0],
+        on_ac: vals[1] != 0i32,
+        is_charging: vals[2] != 0i32,
+        temp_c: vals[3],
+        has_battery: vals[4] != 0i32,
+    }
+}
+
+pub fn thermal_pressure() -> i32 needs { SysMac } {
+    SysMac.thermal_pressure()
+}
+
+pub fn other_display_assertion(own_pid: i32) -> bool needs { SysMac } {
+    SysMac.other_display_assertion(own_pid) != 0i32
+}
+
+pub fn getpid() -> i32 needs { SysMac } {
+    SysMac.getpid()
+}
+
+pub fn epoch_secs() -> i64 needs { SysMac } {
+    SysMac.epoch_secs()
+}
+
+pub fn format_stamp_now() -> str needs { SysMac } {
+    let buf = Vec.filled<u8>(64u64, 0u8)
+    let n = SysMac.format_stamp_now(mut buf)
+    if n == 0u64 { return "" }
+    let raw: [u8] = buf
+    bytes_slice_to_str(raw[0..n])
+}
+
+pub fn pid_alive(pid: i32) -> bool needs { SysMac } {
+    SysMac.pid_alive(pid) != 0i32
+}
+
+pub fn is_caffeinate_pid(pid: i32) -> bool needs { SysMac } {
+    SysMac.is_caffeinate_pid(pid) != 0i32
+}
+
+pub fn kill_pid(pid: i32, wait_exit: bool) needs { SysMac } {
+    let _ = SysMac.kill_pid(pid, if wait_exit { 1i32 } else { 0i32 })
+}
+
+@derive(Copy, Eq)
+pub enum PmsetPrompt {
+    NonInteractive
+    Interactive
+}
+
+pub fn pmset_disablesleep(enable: bool, prompt: PmsetPrompt) -> bool needs { SysMac } {
+    let interactive = prompt is PmsetPrompt.Interactive
+    let rc = SysMac.pmset_disablesleep(
+        if enable { 1i32 } else { 0i32 },
+        if interactive { 1i32 } else { 0i32 },
+    )
+    rc == 0i32
+}
+
+pub fn pmset_batt_text() -> str needs { SysMac } {
+    let buf = Vec.filled<u8>(2048u64, 0u8)
+    let n = SysMac.pmset_batt_text(mut buf)
+    if n == 0u64 { return "" }
+    let raw: [u8] = buf
+    bytes_slice_to_str(raw[0..n])
+}
+
+pub fn spawn_caffeinate(secs: i64, watch_pid: i32) -> i32 needs { SysMac } {
+    SysMac.spawn_caffeinate(secs, watch_pid)
+}
+
+pub fn spawn_caffeinate_pulse() needs { SysMac } {
+    SysMac.spawn_caffeinate_pulse()
+}
+
+pub fn daemonize() -> i32 needs { SysMac } {
+    SysMac.daemonize()
+}
+
+pub fn install_term_handler() needs { SysMac } {
+    SysMac.install_term_handler()
+}
+
+pub fn reset_term_handler() needs { SysMac } {
+    SysMac.reset_term_handler()
+}
+
+pub fn term_requested() -> bool needs { SysMac } {
+    SysMac.term_requested() != 0i32
+}
+
+pub fn kqueue_open() -> i32 needs { SysMac } {
+    SysMac.kqueue_open()
+}
+
+pub fn open_evtonly(path: str) -> i32 needs { SysMac } {
+    let p: [u8] = path
+    SysMac.open_evtonly(p)
+}
+
+pub fn close_fd(fd: i32) needs { SysMac } {
+    SysMac.close_fd(fd)
+}
+
+pub fn kqueue_wait(kq: i32, watch_pid: i32, dir_fd: i32, timeout_ms: i32) -> i32 needs { SysMac } {
+    SysMac.kqueue_wait(kq, watch_pid, dir_fd, timeout_ms)
+}
+
+pub fn run_hook(hook_path: str, mode: str) needs { SysMac } {
+    let hp: [u8] = hook_path
+    let m: [u8] = mode
+    let _ = SysMac.run_hook(hp, m)
+}
+
+pub fn notify(msg: str) needs { SysMac } {
+    let m: [u8] = msg
+    SysMac.notify(m)
+}
+
+pub fn reload_control() needs { SysMac } {
+    SysMac.reload_control()
+}
+
+pub fn install_sudo_rule() -> i32 needs { SysMac } {
+    SysMac.install_sudo_rule()
+}
+
+pub fn run_passthrough_cmd(args: Vec<str>) -> u8 needs { SysMac } {
+    let packed = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..args.len() {
+        packed.push_str(args[i])
+        packed.push_byte(0u8)
+    }
+    let raw: [u8] = packed
+    let rc = SysMac.run_passthrough_cmd(raw)
+    if rc < 0i32 { 1u8 } else if rc > 255i32 { 1u8 } else { rc.to_u8() }
+}

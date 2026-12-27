@@ -7,67 +7,21 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		01BDCFF9BDE444FAEE658819 /* awake in Resources */ = {isa = PBXBuildFile; fileRef = 6FE8869E9303B966C069423B /* awake */; };
-		1445DF7C5CF56FA3EE6698F9 /* AwakeControl.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 40719FBB58A11057332D112D /* AwakeControl.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		5522A5B06D3D9CB41FC3FF17 /* AwakeState.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECE287821462FBC903739E4C /* AwakeState.swift */; };
-		76F53C170AD2741B8B9BAC11 /* AwakeState.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECE287821462FBC903739E4C /* AwakeState.swift */; };
-		86CCC77A1DF346316BBC2100 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C4CE47D3DD6D0B0B6EF16A68 /* Assets.xcassets */; };
-		90FD0F2866C87ED0A5212FAE /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 880978FA398221ED64E4008D /* main.swift */; };
 		D05948D6BC43447133A9B8BC /* SetAwakeIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73615153E850ED3777782D47 /* SetAwakeIntent.swift */; };
 		DA3D7FCA7BD18E7C135BFACA /* AwakeControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1451D49E1C1459C7ED824765 /* AwakeControl.swift */; };
-		DEA06C630E85496209A6431D /* SetAwakeIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73615153E850ED3777782D47 /* SetAwakeIntent.swift */; };
-		EBD3F14F57829DB4C42358E6 /* WelcomeWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE2C18CD6DE6A3CF36144634 /* WelcomeWindow.swift */; };
 /* End PBXBuildFile section */
-
-/* Begin PBXContainerItemProxy section */
-		97F36845EFBF0F6513FEA7E6 /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = 23B9A3829AC0D983FC55D916 /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = 33F6E271B2FD1B4C0353EA2F;
-			remoteInfo = AwakeControl;
-		};
-/* End PBXContainerItemProxy section */
-
-/* Begin PBXCopyFilesBuildPhase section */
-		B44764FD7482277DDDB3D562 /* Embed Foundation Extensions */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = "";
-			dstSubfolderSpec = 13;
-			files = (
-				1445DF7C5CF56FA3EE6698F9 /* AwakeControl.appex in Embed Foundation Extensions */,
-			);
-			name = "Embed Foundation Extensions";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		1451D49E1C1459C7ED824765 /* AwakeControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwakeControl.swift; sourceTree = "<group>"; };
 		40719FBB58A11057332D112D /* AwakeControl.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AwakeControl.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		6FE8869E9303B966C069423B /* awake */ = {isa = PBXFileReference; path = awake; sourceTree = "<group>"; };
 		73615153E850ED3777782D47 /* SetAwakeIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetAwakeIntent.swift; sourceTree = "<group>"; };
-		7E65A836CC9F4D759239465E /* Awake.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Awake.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		880978FA398221ED64E4008D /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
-		B335811111CDB447CAB239CD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		B578B464474A8B44E3904533 /* AwakeControl.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AwakeControl.entitlements; sourceTree = "<group>"; };
-		C4CE47D3DD6D0B0B6EF16A68 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C73DCF91C609CFF8120BA9D2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
-		DE2C18CD6DE6A3CF36144634 /* WelcomeWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WelcomeWindow.swift; sourceTree = "<group>"; };
 		ECE287821462FBC903739E4C /* AwakeState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwakeState.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
-		21842281A6453600A48F6523 /* awake */ = {
-			isa = PBXGroup;
-			children = (
-				6FE8869E9303B966C069423B /* awake */,
-			);
-			name = awake;
-			path = ..;
-			sourceTree = "<group>";
-		};
 		23D92C445EA4BF74345B1125 /* Widget */ = {
 			isa = PBXGroup;
 			children = (
@@ -76,16 +30,6 @@
 				C73DCF91C609CFF8120BA9D2 /* Info.plist */,
 			);
 			path = Widget;
-			sourceTree = "<group>";
-		};
-		38990D9B9D3A8ED035F4E89F /* App */ = {
-			isa = PBXGroup;
-			children = (
-				B335811111CDB447CAB239CD /* Info.plist */,
-				880978FA398221ED64E4008D /* main.swift */,
-				DE2C18CD6DE6A3CF36144634 /* WelcomeWindow.swift */,
-			);
-			path = App;
 			sourceTree = "<group>";
 		};
 		38CF060EF03854AA51407F2A /* Shared */ = {
@@ -100,9 +44,6 @@
 		4CAD08AAE9661A2676432290 = {
 			isa = PBXGroup;
 			children = (
-				C4CE47D3DD6D0B0B6EF16A68 /* Assets.xcassets */,
-				38990D9B9D3A8ED035F4E89F /* App */,
-				21842281A6453600A48F6523 /* awake */,
 				38CF060EF03854AA51407F2A /* Shared */,
 				23D92C445EA4BF74345B1125 /* Widget */,
 				5A4047060AC251309745CC34 /* Products */,
@@ -112,7 +53,6 @@
 		5A4047060AC251309745CC34 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				7E65A836CC9F4D759239465E /* Awake.app */,
 				40719FBB58A11057332D112D /* AwakeControl.appex */,
 			);
 			name = Products;
@@ -138,26 +78,6 @@
 			productReference = 40719FBB58A11057332D112D /* AwakeControl.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
-		85435FD7247D379480ECAC14 /* Awake */ = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = 344EBF1C64FEF357DF5FAB44 /* Build configuration list for PBXNativeTarget "Awake" */;
-			buildPhases = (
-				49A1AC8B8E84C4EF3CE2F1B3 /* Sources */,
-				3DEB0F49C09B1125AA3EEA97 /* Resources */,
-				B44764FD7482277DDDB3D562 /* Embed Foundation Extensions */,
-			);
-			buildRules = (
-			);
-			dependencies = (
-				08DD447AAD14FFCAA3DA76B7 /* PBXTargetDependency */,
-			);
-			name = Awake;
-			packageProductDependencies = (
-			);
-			productName = Awake;
-			productReference = 7E65A836CC9F4D759239465E /* Awake.app */;
-			productType = "com.apple.product-type.application";
-		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -165,13 +85,9 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					33F6E271B2FD1B4C0353EA2F = {
-						DevelopmentTeam = "";
-						ProvisioningStyle = Manual;
-					};
-					85435FD7247D379480ECAC14 = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Manual;
 					};
@@ -191,36 +107,12 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				85435FD7247D379480ECAC14 /* Awake */,
 				33F6E271B2FD1B4C0353EA2F /* AwakeControl */,
 			);
 		};
 /* End PBXProject section */
 
-/* Begin PBXResourcesBuildPhase section */
-		3DEB0F49C09B1125AA3EEA97 /* Resources */ = {
-			isa = PBXResourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				86CCC77A1DF346316BBC2100 /* Assets.xcassets in Resources */,
-				01BDCFF9BDE444FAEE658819 /* awake in Resources */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-/* End PBXResourcesBuildPhase section */
-
 /* Begin PBXSourcesBuildPhase section */
-		49A1AC8B8E84C4EF3CE2F1B3 /* Sources */ = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				76F53C170AD2741B8B9BAC11 /* AwakeState.swift in Sources */,
-				DEA06C630E85496209A6431D /* SetAwakeIntent.swift in Sources */,
-				EBD3F14F57829DB4C42358E6 /* WelcomeWindow.swift in Sources */,
-				90FD0F2866C87ED0A5212FAE /* main.swift in Sources */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 		9F645F271CCD1ADDA647B9F2 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -233,31 +125,7 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
-/* Begin PBXTargetDependency section */
-		08DD447AAD14FFCAA3DA76B7 /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = 33F6E271B2FD1B4C0353EA2F /* AwakeControl */;
-			targetProxy = 97F36845EFBF0F6513FEA7E6 /* PBXContainerItemProxy */;
-		};
-/* End PBXTargetDependency section */
-
 /* Begin XCBuildConfiguration section */
-		3AB8763EA92C19EDE60ED98A /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				COMBINE_HIDPI_IMAGES = YES;
-				ENABLE_HARDENED_RUNTIME = YES;
-				INFOPLIST_FILE = App/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/../Frameworks",
-				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.illyism.awake;
-				SDKROOT = macosx;
-			};
-			name = Debug;
-		};
 		838FE0DDFC88648E16CA3026 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -274,22 +142,6 @@
 				SDKROOT = macosx;
 			};
 			name = Debug;
-		};
-		96B951669FA963E0C761ACA8 /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				COMBINE_HIDPI_IMAGES = YES;
-				ENABLE_HARDENED_RUNTIME = YES;
-				INFOPLIST_FILE = App/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/../Frameworks",
-				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.illyism.awake;
-				SDKROOT = macosx;
-			};
-			name = Release;
 		};
 		973C6B1EE1C40A4EA7B36D91 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -456,15 +308,6 @@
 			buildConfigurations = (
 				838FE0DDFC88648E16CA3026 /* Debug */,
 				F4FB70B81F51F79BD02F3303 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Debug;
-		};
-		344EBF1C64FEF357DF5FAB44 /* Build configuration list for PBXNativeTarget "Awake" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				3AB8763EA92C19EDE60ED98A /* Debug */,
-				96B951669FA963E0C761ACA8 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

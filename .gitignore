@@ -1,4 +1,6 @@
 .DS_Store
+.blood/
+build/
 control/build/
 control/*.xcodeproj/project.xcworkspace/
 control/*.xcodeproj/xcuserdata/

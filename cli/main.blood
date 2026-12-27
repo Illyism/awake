@@ -1,0 +1,507 @@
+/// Awake CLI and lid-closed safety watcher daemon (pure Blood + macOS IOKit/Darwin FFI).
+/// Keeps macOS awake including with the lid closed, locks screen on lid close and idle,
+/// and auto-pauses on low battery or clamshell heat with hysteresis auto-resume.
+namespace awake
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte('\n')
+    let raw: [u8] = out
+    let _ = try { std.sys.Stdio.write_out(raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_usage(cfg: awake.state.Config) needs { std.sys.Stdio } {
+    println_out("Keep this Mac awake, including when you close the lid.")
+    println_out("  awake            until asleep")
+    println_out("  awake 45m        duration (s / m / h, or minutes)")
+    println_out("  awake -- cmd     while cmd runs")
+    println_out("  asleep           restore sleep")
+    println_out("  awake status     show state, timer, thermal & battery")
+    println_out("  awake setup      install passwordless pmset sudo rule")
+    println_out("On battery at ${cfg.min_battery}% or less, awake pauses and resumes when charged.")
+    println_out("Lid closed: pauses at ${cfg.min_battery_lid}% battery or >=${cfg.max_batt_temp_lid}C, and resumes when calm.")
+}
+
+priv fn note_on(cfg: awake.state.Config, dur_label: str) needs { std.sys.Stdio } {
+    if dur_label.is_empty() {
+        println_out("Awake. Lid can close. Wi-Fi stays up.")
+    } else {
+        println_out("Awake for $dur_label. Lid can close. Wi-Fi stays up.")
+    }
+    println_out("Stops on its own when the timer or command ends. Or run: asleep")
+    println_out("Pauses if battery drops to ${cfg.min_battery}% (or runs hot with lid closed) and resumes when calm.")
+}
+
+priv fn spawn_caffeinate_and_record(cfg: awake.state.Config, secs: i64, watch_pid: i32) -> i32 needs { awake.sys.SysMac } {
+    let pid = awake.sys.spawn_caffeinate(secs, watch_pid)
+    if pid > 0i32 {
+        let _ = awake.sys.write_atomic(cfg.pid_file, "$pid")
+    }
+    pid
+}
+
+priv fn cmd_stop(cfg: awake.state.Config, quiet_if_already: bool) needs { std.sys.Stdio, awake.sys.SysMac } {
+    if quiet_if_already {
+        let has_caff = awake.state.caffeinate_pid(cfg).is_some()
+        let has_lid = awake.sys.sleep_disabled()
+        let has_paused = awake.sys.file_exists_regular(cfg.paused_file)
+        let has_watch = awake.state.live_pid(cfg.watch_file).is_some()
+        if !has_caff && !has_lid && !has_paused && !has_watch {
+            println_out("Already asleep.")
+            awake.sys.unlink(cfg.pid_file)
+            awake.sys.unlink(cfg.watch_file)
+            awake.sys.unlink(cfg.paused_file)
+            awake.sys.unlink(cfg.until_file)
+            awake.state.run_sleep_hook(cfg, "idle")
+            return
+        }
+    }
+
+    awake.state.stop_watcher(cfg)
+    if awake.state.caffeinate_pid(cfg) is .Some(pid) {
+        awake.sys.kill_pid(pid, true)
+    }
+    awake.sys.unlink(cfg.pid_file)
+    awake.sys.unlink(cfg.paused_file)
+    awake.sys.unlink(cfg.until_file)
+    awake.sys.unlink(cfg.sleep_disabled_file)
+    let _ = awake.state.restore_lid(awake.sys.PmsetPrompt.Interactive)
+    awake.sys.reload_control()
+    println_out("Sleep restored.")
+    awake.state.run_sleep_hook(cfg, "idle")
+}
+
+priv fn cmd_status(cfg: awake.state.Config) needs { std.sys.Stdio, awake.sys.SysMac } {
+    let now = awake.sys.epoch_secs()
+    let rem = ""
+    if awake.state.read_until_ts(cfg) is .Some(end_ts) {
+        if end_ts > now {
+            rem = " (${awake.state.fmt_duration(end_ts - now)} left)"
+        }
+    }
+
+    let active_pid = awake.state.caffeinate_pid(cfg)
+    if active_pid is .Some(pid) {
+        println_out("awake  caffeinate pid ${pid}${rem}")
+    } else if awake.sys.file_exists_regular(cfg.paused_file) && awake.state.live_pid(cfg.watch_file).is_some() {
+        let paused_text = awake.sys.read_trimmed(cfg.paused_file) ?? ""
+        println_out("awake  paused (${paused_text}, will resume when calm)${rem}")
+        awake.sys.unlink(cfg.pid_file)
+    } else {
+        println_out("awake  off")
+        awake.sys.unlink(cfg.pid_file)
+        awake.sys.unlink(cfg.paused_file)
+        awake.sys.unlink(cfg.until_file)
+    }
+
+    if awake.sys.sleep_disabled() {
+        if active_pid.is_some() {
+            println_out("lid    sleep disabled")
+        } else {
+            println_out("lid    sleep still disabled from a dead session. Run: asleep")
+        }
+    } else {
+        println_out("lid    will sleep on close")
+    }
+
+    let batt = awake.sys.battery_telemetry()
+    if batt.temp_c >= 0i32 {
+        println_out("temp   ${batt.temp_c}C (lid limit ${cfg.max_batt_temp_lid}C)")
+    }
+
+    if awake.sys.read_trimmed(cfg.last_stop_file) is .Some(ls) {
+        if !ls.is_empty() {
+            println_out("last   auto-stop: $ls")
+        }
+    }
+
+    let batt_text = awake.sys.pmset_batt_text()
+    let lines = batt_text.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        if !ln.is_empty() {
+            println_out("power  $ln")
+        }
+    }
+}
+
+priv fn cmd_on_sleep(cfg: awake.state.Config) needs { awake.sys.SysMac } {
+    if awake.state.caffeinate_pid(cfg).is_some() && awake.sys.sleep_disabled() {
+        awake.state.run_sleep_hook(cfg, "idle")
+    } else {
+        awake.state.run_sleep_hook(cfg, "sleep")
+    }
+}
+
+priv fn is_safety_reason(reason: str) -> bool {
+    reason.starts_with("battery") || reason.starts_with("lid closed and")
+}
+
+/// Runs inside the daemonized watcher child process.
+/// Uses Darwin kqueue (EVFILT_PROC on caffeinate + EVFILT_VNODE on cache dir) with a 2s tick.
+priv fn run_watcher_loop(
+    cfg: awake.state.Config,
+    initial_pid: i32,
+    initial_can_resume: bool,
+    end_ts: i64,
+) needs { awake.sys.SysMac } {
+    awake.sys.install_term_handler()
+    let kq = awake.sys.kqueue_open()
+    let dir_fd = awake.sys.open_evtonly(cfg.cache_dir)
+    defer {
+        awake.sys.close_fd(dir_fd)
+        awake.sys.close_fd(kq)
+    }
+
+    let pid = initial_pid
+    let can_resume = initial_can_resume
+    let n: i64 = 0i64
+    let hot: i32 = 0i32
+    let was_closed = awake.sys.lid_closed()
+    let reason = ""
+
+    loop {
+        if awake.sys.term_requested() { return }
+
+        // Phase 1: Monitor active caffeinate
+        if pid > 0i32 {
+            reason = ""
+            while awake.sys.pid_alive(pid) {
+                let mask = awake.sys.kqueue_wait(kq, pid, dir_fd, 2000i32)
+                if awake.sys.term_requested() || (mask & 4i32) != 0i32 { return }
+                if (mask & 1i32) != 0i32 || !awake.sys.pid_alive(pid) { break }
+
+                let now = awake.sys.epoch_secs()
+                if end_ts > 0i64 && now >= end_ts {
+                    can_resume = false
+                    awake.sys.kill_pid(pid, false)
+                    break
+                }
+
+                let closed = awake.sys.lid_closed()
+                if closed && !was_closed {
+                    awake.sys.lock_screen()
+                    awake.state.run_sleep_hook(cfg, "idle")
+                }
+                was_closed = closed
+
+                n += 1i64
+                if n % 15i64 == 0i64 {
+                    if cfg.lock_idle_secs > 0i64 && !awake.sys.console_locked() {
+                        if awake.sys.hid_idle_secs() is .Some(idle_s) {
+                            if idle_s >= cfg.lock_idle_secs && !awake.sys.other_display_assertion(pid) {
+                                awake.sys.lock_screen()
+                            }
+                        }
+                    }
+
+                    if !awake.sys.sleep_disabled() && !awake.sys.pmset_disablesleep(true, awake.sys.PmsetPrompt.NonInteractive) {
+                        reason = "lid sleep was re-enabled"
+                        can_resume = false
+                        awake.sys.kill_pid(pid, false)
+                        break
+                    }
+
+                    if awake.state.stop_reason(cfg, false) is .Some(cand) {
+                        let is_batt = cand.starts_with("battery")
+                        hot += 1i32
+                        if is_batt || hot >= 2i32 {
+                            reason = move cand
+                            break
+                        }
+                    } else {
+                        hot = 0i32
+                    }
+                }
+            }
+
+            // If another awake session replaced our pidfile, exit cleanly without touching it.
+            let recorded_pid = awake.state.read_pid_file(cfg.pid_file)
+            if !(recorded_pid is .Some(rp)) || rp != pid {
+                return
+            }
+
+            let now_stamp = awake.sys.format_stamp_now()
+            let stamp = if reason.is_empty() { now_stamp.clone() } else { "${reason}, ${now_stamp}" }
+
+            if reason.is_empty() || !can_resume || !awake.sys.pid_alive(pid) {
+                awake.sys.unlink(cfg.pid_file)
+                awake.sys.unlink(cfg.paused_file)
+                awake.sys.unlink(cfg.until_file)
+                awake.sys.unlink(cfg.watch_file)
+                if !reason.is_empty() {
+                    let _ = awake.sys.write_atomic(cfg.last_stop_file, stamp)
+                }
+                awake.sys.reload_control()
+                let suffix = if reason.is_empty() { "" } else { ": $reason" }
+                if awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive) {
+                    awake.sys.notify("Stopped${suffix}. Sleep restored.")
+                } else {
+                    awake.sys.notify("Stopped${suffix}, but lid sleep is still off. Run: asleep")
+                }
+                if !is_safety_reason(reason) {
+                    awake.state.run_sleep_hook(cfg, "idle")
+                }
+                return
+            }
+
+            // Pause and enter Phase 2 waiting to auto-resume when calm.
+            let _ = awake.sys.write_atomic(cfg.last_stop_file, stamp)
+            let _ = awake.sys.write_atomic(cfg.paused_file, stamp)
+            awake.sys.unlink(cfg.pid_file)
+            awake.sys.kill_pid(pid, true)
+            if awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive) {
+                awake.sys.notify("Paused: ${reason}. Will resume when calm.")
+            } else {
+                awake.sys.notify("Paused: ${reason}, but lid sleep is still off. Run: asleep")
+            }
+            awake.sys.reload_control()
+            pid = 0i32
+        }
+
+        // Phase 2: Wait while paused until calm (with hysteresis)
+        let calm: i32 = 0i32
+        while awake.sys.file_exists_regular(cfg.paused_file) {
+            let mask = awake.sys.kqueue_wait(kq, 0i32, dir_fd, 2000i32)
+            if awake.sys.term_requested() || (mask & 4i32) != 0i32 { return }
+            if !awake.sys.file_exists_regular(cfg.paused_file) { break }
+
+            let now = awake.sys.epoch_secs()
+            if end_ts > 0i64 && now >= end_ts {
+                awake.sys.unlink(cfg.paused_file)
+                awake.sys.unlink(cfg.until_file)
+                awake.sys.unlink(cfg.watch_file)
+                awake.sys.reload_control()
+                return
+            }
+
+            if awake.state.stop_reason(cfg, true).is_some() {
+                calm = 0i32
+            } else {
+                calm += 1i32
+                if calm >= 2i32 {
+                    let rem: i64 = 0i64
+                    if end_ts > 0i64 {
+                        rem = end_ts - now
+                        if rem <= 0i64 {
+                            awake.sys.unlink(cfg.paused_file)
+                            awake.sys.unlink(cfg.until_file)
+                            awake.sys.unlink(cfg.watch_file)
+                            awake.sys.reload_control()
+                            return
+                        }
+                    }
+
+                    if awake.state.enable_lid(awake.sys.PmsetPrompt.NonInteractive) {
+                        let new_pid = spawn_caffeinate_and_record(cfg, rem, 0i32)
+                        if new_pid > 0i32 {
+                            pid = new_pid
+                            awake.sys.spawn_caffeinate_pulse()
+                            awake.sys.unlink(cfg.paused_file)
+                            awake.sys.reload_control()
+                            let after_str = if reason.is_empty() { "" } else { " after $reason" }
+                            awake.sys.notify("Resumed${after_str}. Awake again.")
+                            n = 0i64
+                            hot = 0i32
+                            reason = ""
+                            was_closed = awake.sys.lid_closed()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        if !awake.sys.file_exists_regular(cfg.pid_file) {
+            awake.sys.unlink(cfg.until_file)
+            awake.sys.unlink(cfg.watch_file)
+            return
+        }
+    }
+}
+
+priv fn launch_watcher(
+    cfg: awake.state.Config,
+    caff_pid: i32,
+    can_resume: bool,
+    end_ts: i64,
+) -> bool needs { awake.sys.SysMac } {
+    if end_ts > 0i64 {
+        let _ = awake.sys.write_atomic(cfg.until_file, "$end_ts")
+    } else {
+        awake.sys.unlink(cfg.until_file)
+    }
+
+    let child_pid = awake.sys.daemonize()
+    if child_pid < 0i32 {
+        return false
+    }
+    if child_pid == 0i32 {
+        // Inside daemonized child: write our own PID too in case parent exits first, then loop.
+        let self_pid = awake.sys.getpid()
+        let _ = awake.sys.write_atomic(cfg.watch_file, "$self_pid")
+        run_watcher_loop(cfg, caff_pid, can_resume, end_ts)
+        return true
+    }
+
+    // Parent process: record watcher PID and notify Control Center.
+    let _ = awake.sys.write_atomic(cfg.watch_file, "$child_pid")
+    awake.sys.reload_control()
+    false
+}
+
+priv fn start_idle(cfg: awake.state.Config, secs: i64) -> bool needs { awake.sys.SysMac } {
+    let end_ts: i64 = if secs > 0i64 { awake.sys.epoch_secs() + secs } else { 0i64 }
+    awake.state.stop_watcher(cfg)
+    if awake.state.caffeinate_pid(cfg) is .Some(old_pid) {
+        awake.sys.kill_pid(old_pid, true)
+    }
+    awake.sys.unlink(cfg.paused_file)
+    let pid = spawn_caffeinate_and_record(cfg, secs, 0i32)
+    if pid <= 0i32 { return false }
+    launch_watcher(cfg, pid, true, end_ts)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { awake.sys.SysMac } {
+        let cfg = awake.state.load_config()
+        let cache_rc = awake.sys.ensure_cache_dir(cfg.cache_dir)
+        if cache_rc == -2i32 {
+            std.sys.Stdio.eprintln("Refusing symlinked cache directory: ${cfg.cache_dir}")
+            return 1u8
+        }
+        if cache_rc == -3i32 {
+            std.sys.Stdio.eprintln("Refusing cache directory not owned by current user: ${cfg.cache_dir}")
+            return 1u8
+        }
+        if cache_rc != 0i32 {
+            std.sys.Stdio.eprintln("Failed to prepare cache directory: ${cfg.cache_dir}")
+            return 1u8
+        }
+
+        let raw_args = std.os.args()
+        let args: Vec<str> = []
+        let prog = awake.sys.argv0_basename()
+        let first_raw = if raw_args.len() > 0u64 { raw_args[0].clone() } else { "" }
+
+        if prog == "asleep" {
+            let is_meta = first_raw == "-h" || first_raw == "--help" || first_raw == "help"
+                || first_raw == "-v" || first_raw == "--version" || first_raw == "version"
+            if !is_meta {
+                args.push("stop")
+            }
+        }
+        for i in 0u64..raw_args.len() {
+            args.push(raw_args[i].clone())
+        }
+
+        let arg0 = if args.len() > 0u64 { args[0].clone() } else { "" }
+
+        if arg0 == "-h" || arg0 == "--help" || arg0 == "help" {
+            print_usage(cfg)
+            return 0u8
+        }
+        if arg0 == "-v" || arg0 == "--version" || arg0 == "version" {
+            println_out("awake ${awake.state.VERSION}")
+            return 0u8
+        }
+        if arg0 == "setup" {
+            let rc = awake.sys.install_sudo_rule()
+            if rc == -2i32 {
+                std.sys.Stdio.eprintln("Failed to validate sudoers rule.")
+                return 1u8
+            }
+            if rc != 0i32 {
+                return 1u8
+            }
+            println_out("Installed /etc/sudoers.d/awake.")
+            return 0u8
+        }
+        if arg0 == "stop" || arg0 == "off" {
+            cmd_stop(cfg, true)
+            return 0u8
+        }
+        if arg0 == "status" {
+            cmd_status(cfg)
+            return 0u8
+        }
+        if arg0 == "is-on" {
+            let on = awake.state.caffeinate_pid(cfg).is_some() && awake.sys.sleep_disabled()
+            return if on { 0u8 } else { 1u8 }
+        }
+        if arg0 == "--on-sleep" || arg0 == "--sleep-unmount" {
+            cmd_on_sleep(cfg)
+            return 0u8
+        }
+        if arg0 == "--resume" {
+            if !awake.sys.file_exists_regular(cfg.paused_file) { return 0u8 }
+            if awake.state.live_pid(cfg.watch_file).is_some() { return 0u8 }
+            if awake.state.caffeinate_pid(cfg).is_some() { return 0u8 }
+            let end_ts = awake.state.read_until_ts(cfg) ?? 0i64
+            let _ = launch_watcher(cfg, 0i32, true, end_ts)
+            return 0u8
+        }
+
+        // If already awake with no timer and no arguments passed, report already awake.
+        if awake.state.caffeinate_pid(cfg) is .Some(active_pid) {
+            if awake.sys.sleep_disabled() && args.is_empty() && !awake.sys.file_exists_regular(cfg.until_file) {
+                std.sys.Stdio.eprintln("Already awake (pid $active_pid). Stop with: asleep")
+                return 0u8
+            }
+        }
+
+        let idx: u64 = 0u64
+        let secs: i64 = 0i64
+        if idx < args.len() {
+            if awake.state.parse_seconds(args[idx]) is .Some(parsed) {
+                secs = parsed
+                idx += 1u64
+            }
+        }
+        if idx < args.len() && args[idx] == "--" {
+            idx += 1u64
+        }
+
+        if !awake.state.enable_lid(awake.sys.PmsetPrompt.Interactive) {
+            std.sys.Stdio.eprintln("Lid close will still sleep this Mac. CLI calls will drop.")
+            std.sys.Stdio.eprintln("Run: awake setup   (or: sudo install -m 0440 -o root -g wheel sudoers.d/awake /etc/sudoers.d/awake)")
+            return 1u8
+        }
+
+        let dur_label = if secs > 0i64 { awake.state.fmt_duration(secs) } else { "" }
+
+        if idx < args.len() {
+            let cmd_args: Vec<str> = []
+            for j in idx..args.len() {
+                cmd_args.push(args[j].clone())
+            }
+            awake.state.stop_watcher(cfg)
+            if awake.state.caffeinate_pid(cfg) is .Some(old_pid) {
+                awake.sys.kill_pid(old_pid, true)
+            }
+            awake.sys.unlink(cfg.paused_file)
+            awake.sys.unlink(cfg.until_file)
+
+            awake.sys.install_term_handler()
+            note_on(cfg, dur_label)
+            let self_pid = awake.sys.getpid()
+            let caff_pid = spawn_caffeinate_and_record(cfg, secs, self_pid)
+            let end_ts: i64 = if secs > 0i64 { awake.sys.epoch_secs() + secs } else { 0i64 }
+            if launch_watcher(cfg, caff_pid, false, end_ts) {
+                return 0u8
+            }
+
+            let ec = awake.sys.run_passthrough_cmd(cmd_args)
+            awake.sys.reset_term_handler()
+            cmd_stop(cfg, false)
+            return ec
+        }
+
+        if start_idle(cfg, secs) {
+            return 0u8
+        }
+        note_on(cfg, dur_label)
+        0u8
+    }
+}

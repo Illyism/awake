@@ -1,0 +1,984 @@
+/// Awake.app - Pure-Blood Metal GPU Setup/Status Window (`pkg/ui` + `ui.app.Runner`)
+/// paired with a thin native macOS menu bar & IOKit/kqueue observer shim.
+/// Zero main-thread blocking, ~0% idle CPU via self-pipe wakeup + event-driven observers.
+namespace awake_app
+
+// ============================================================================
+// Palette
+// ============================================================================
+
+priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0x111216u32, 1.0) }
+priv fn c_card() -> ui.Color { ui.Color.from_rgb(0x181a20u32, 1.0) }
+priv fn c_card_hi() -> ui.Color { ui.Color.from_rgb(0x21242cu32, 1.0) }
+priv fn c_card_press() -> ui.Color { ui.Color.from_rgb(0x2a2e38u32, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.from_rgb(0x272a33u32, 1.0) }
+priv fn c_border_hi() -> ui.Color { ui.Color.from_rgb(0x3a3f4du32, 1.0) }
+priv fn c_divider() -> ui.Color { ui.Color.from_rgb(0x23262fu32, 1.0) }
+priv fn c_white() -> ui.Color { ui.Color.from_rgb(0xf4f5f7u32, 1.0) }
+priv fn c_sub() -> ui.Color { ui.Color.from_rgb(0x9ca0aeu32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x6e7280u32, 1.0) }
+priv fn c_amber() -> ui.Color { ui.Color.from_rgb(0xf0a028u32, 1.0) }
+priv fn c_amber_hi() -> ui.Color { ui.Color.from_rgb(0xffb547u32, 1.0) }
+priv fn c_amber_deep() -> ui.Color { ui.Color.from_rgb(0xd4881au32, 1.0) }
+priv fn c_amber_soft() -> ui.Color { ui.Color.from_rgb(0xf0a028u32, 0.16) }
+priv fn c_amber_ring() -> ui.Color { ui.Color.from_rgb(0xf0a028u32, 0.45) }
+priv fn c_ink_dark() -> ui.Color { ui.Color.from_rgb(0x120f08u32, 1.0) }
+priv fn c_green() -> ui.Color { ui.Color.from_rgb(0x30c888u32, 1.0) }
+priv fn c_orange() -> ui.Color { ui.Color.from_rgb(0xf2994au32, 1.0) }
+priv fn c_slate_btn() -> ui.Color { ui.Color.from_rgb(0x2c303au32, 1.0) }
+priv fn c_slate_btn_hi() -> ui.Color { ui.Color.from_rgb(0x373c48u32, 1.0) }
+
+// ============================================================================
+// Snapshot & Background Worker Protocol
+// ============================================================================
+
+pub struct StateSnapshot {
+    pub is_on: bool
+    pub is_stale: bool
+    pub paused_orphan: bool
+    pub lid_closed: bool
+    pub has_battery: bool
+    pub on_ac: bool
+    pub batt_pct: i32
+    pub temp_c: i32
+    pub rem_text: str
+    pub paused_reason: str
+    pub last_stop: str
+    pub sudo_ready: bool
+    pub cli_ready: bool
+    pub launch_at_login: bool
+}
+
+pub enum WorkerJob {
+    CheckState { reset_last_on: bool }
+    SetAwake { on: bool, duration: str }
+    SetupSudo
+    InstallCli
+    ToggleLogin
+    RunSleepHook
+    ResumeWatcher
+    Shutdown
+}
+
+pub enum WorkerEvent {
+    Snap { snap: StateSnapshot, clear_busy: bool }
+    BusyChanged { busy: bool }
+}
+
+pub struct AppState {
+    pub snap: StateSnapshot
+    pub show_welcome: bool
+    pub needs_focus_welcome: bool
+    pub menu_bar_hidden: bool
+    pub busy: bool
+    pub last_on: Option<bool>
+    pub was_clamshell_closed: bool
+    pub stale_since_secs: i64
+    pub is_transitioning: bool
+    pub quit_requested: bool
+}
+
+pub enum Msg {
+    WorkerReady
+    SafetyTick
+    CloseWelcome
+    ToggleAwake
+    SetDuration { spec: str }
+    EnableGuard
+    InstallCli
+    ToggleLogin
+    QuitApp
+}
+
+// ============================================================================
+// Pure State Snapshot Helpers (Run on Background Worker Thread)
+// ============================================================================
+
+priv fn format_remaining_short(secs: i64) -> str {
+    if secs >= 3600i64 {
+        let h = secs / 3600i64
+        let m = ((secs % 3600i64) + 59i64) / 60i64
+        if m > 0i64 { "${h}h ${m}m" } else { "${h}h" }
+    } else {
+        let clamped = if secs < 1i64 { 1i64 } else { secs }
+        "${(clamped + 59i64) / 60i64}m"
+    }
+}
+
+priv fn read_snapshot(cfg: awake.state.Config) -> StateSnapshot needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge } {
+    let sleep_dis = awake.sys.sleep_disabled()
+    let is_on = false
+    let is_stale = false
+    let paused_orphan = false
+
+    match awake.state.read_pid_file(cfg.pid_file) {
+        .Some(pid) => {
+            let caff_ok = awake.sys.pid_alive(pid) && awake.sys.is_caffeinate_pid(pid)
+            is_on = caff_ok && sleep_dis
+            is_stale = !is_on
+        },
+        .None => {
+            let paused_exists = awake.sys.file_exists_regular(cfg.paused_file)
+            let watch_alive = awake.state.live_pid(cfg.watch_file).is_some()
+            is_on = false
+            is_stale = sleep_dis
+            paused_orphan = paused_exists && !watch_alive
+        },
+    }
+
+    let rem_text = ""
+    if awake.state.read_until_ts(cfg) is .Some(until_ts) {
+        let now = awake.sys.epoch_secs()
+        if until_ts > now {
+            rem_text = format_remaining_short(until_ts - now)
+        }
+    }
+
+    let paused_reason = awake.sys.read_trimmed(cfg.paused_file) ?? ""
+    let last_stop = awake.sys.read_trimmed(cfg.last_stop_file) ?? ""
+    let batt = awake.sys.battery_telemetry()
+
+    StateSnapshot {
+        is_on,
+        is_stale,
+        paused_orphan,
+        lid_closed: awake.sys.lid_closed(),
+        has_battery: batt.has_battery,
+        on_ac: batt.on_ac,
+        batt_pct: batt.percent,
+        temp_c: batt.temp_c,
+        rem_text: move rem_text,
+        paused_reason: move paused_reason,
+        last_stop: move last_stop,
+        sudo_ready: awake_app.bridge.MacWorkerBridge.is_sudo_installed() != 0i32,
+        cli_ready: awake_app.bridge.MacWorkerBridge.is_cli_installed() != 0i32,
+        launch_at_login: awake_app.bridge.MacWorkerBridge.is_launch_at_login() != 0i32,
+    }
+}
+
+priv fn emit_event(
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    wake_w: i32,
+    move ev: WorkerEvent,
+) needs { awake_app.bridge.MacWorkerBridge } {
+    std.sync.Shared.with_mutex(events, { mut q => q.push(move ev) })
+    awake_app.bridge.signal_wake(wake_w)
+}
+
+priv fn run_worker(
+    cfg: awake.state.Config,
+    rx: std.sync.Receiver<WorkerJob>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    wake_w: i32,
+) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge } {
+    loop {
+        let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match move job {
+            .Shutdown => break,
+            .CheckState { reset_last_on } => {
+                let snap = read_snapshot(cfg)
+                if reset_last_on && snap.is_on {
+                    awake.sys.set_clamshell_disabled(true)
+                }
+                emit_event(events, wake_w, WorkerEvent.Snap { snap: move snap, clear_busy: false })
+            },
+            .SetAwake { on, duration } => {
+                emit_event(events, wake_w, WorkerEvent.BusyChanged { busy: true })
+                awake.sys.set_clamshell_disabled(on)
+                let cli_arg = if on { duration.clone() } else { "stop" }
+                let _ = awake_app.bridge.run_cli(cli_arg)
+                let snap1 = read_snapshot(cfg)
+                let active = snap1.is_on
+                if on && !active && !snap1.sudo_ready {
+                    if awake_app.bridge.MacWorkerBridge.install_sudo_interactive() != 0i32 {
+                        let _ = awake_app.bridge.run_cli(cli_arg)
+                        let snap2 = read_snapshot(cfg)
+                        active = snap2.is_on
+                    }
+                }
+                awake.sys.set_clamshell_disabled(active)
+                awake_app.bridge.MacWorkerBridge.reload_controls(0i32)
+                let final_snap = read_snapshot(cfg)
+                emit_event(events, wake_w, WorkerEvent.Snap { snap: move final_snap, clear_busy: true })
+            },
+            .SetupSudo => {
+                emit_event(events, wake_w, WorkerEvent.BusyChanged { busy: true })
+                let _ = awake_app.bridge.MacWorkerBridge.install_sudo_interactive()
+                let snap = read_snapshot(cfg)
+                emit_event(events, wake_w, WorkerEvent.Snap { snap: move snap, clear_busy: true })
+            },
+            .InstallCli => {
+                let _ = awake_app.bridge.MacWorkerBridge.install_cli_symlinks()
+                let snap = read_snapshot(cfg)
+                emit_event(events, wake_w, WorkerEvent.Snap { snap: move snap, clear_busy: false })
+            },
+            .ToggleLogin => {
+                let _ = awake_app.bridge.MacWorkerBridge.toggle_launch_at_login()
+                let snap = read_snapshot(cfg)
+                emit_event(events, wake_w, WorkerEvent.Snap { snap: move snap, clear_busy: false })
+            },
+            .RunSleepHook => {
+                let raw_hook: [u8] = cfg.hook_file
+                if awake.sys.SysMac.is_trusted_exec(raw_hook, 0i32) != 0i32 {
+                    let _ = awake_app.bridge.run_cli("--on-sleep")
+                }
+            },
+            .ResumeWatcher => {
+                let _ = awake_app.bridge.run_cli("--resume")
+                let snap = read_snapshot(cfg)
+                emit_event(events, wake_w, WorkerEvent.Snap { snap: move snap, clear_busy: false })
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Main-Thread State Reconciliation (100% Non-Blocking)
+// ============================================================================
+
+priv fn dispatch_job(tx: std.sync.Sink<WorkerJob>, move job: WorkerJob) {
+    let _ = tx.try_send(move job)
+}
+
+priv fn sync_native_bar(st: AppState) needs { awake_app.bridge.MacUiBridge } {
+    awake_app.bridge.sync_menu_bar(awake_app.bridge.MenuBarSync {
+        is_on: st.snap.is_on,
+        is_paused: !st.snap.paused_reason.is_empty(),
+        sudo_ready: st.snap.sudo_ready,
+        cli_ready: st.snap.cli_ready,
+        launch_at_login: st.snap.launch_at_login,
+        lid_closed: st.snap.lid_closed,
+        has_battery: st.snap.has_battery,
+        on_ac: st.snap.on_ac,
+        batt_pct: st.snap.batt_pct,
+        temp_c: st.snap.temp_c,
+        rem: st.snap.rem_text.clone(),
+        paused_reason: st.snap.paused_reason.clone(),
+        last_stop: st.snap.last_stop.clone(),
+    })
+}
+
+priv fn apply_snapshot(
+    mut st: AppState,
+    move snap: StateSnapshot,
+    clear_busy: bool,
+    tx: std.sync.Sink<WorkerJob>,
+) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+    if clear_busy {
+        st.busy = false
+        st.is_transitioning = false
+    }
+
+    // Detect lid-close edge (match Monitor.check() in Swift app).
+    if snap.lid_closed && !st.was_clamshell_closed {
+        if snap.is_on {
+            awake.sys.lock_screen()
+        }
+        dispatch_job(tx, WorkerJob.RunSleepHook)
+    }
+    st.was_clamshell_closed = snap.lid_closed
+
+    let on_changed = match st.last_on {
+        .Some(prev) => prev != snap.is_on
+        .None => true
+    }
+    if on_changed {
+        st.last_on = .Some(snap.is_on)
+        awake_app.bridge.MacWorkerBridge.reload_controls(0i32)
+    }
+
+    if snap.paused_orphan {
+        dispatch_job(tx, WorkerJob.ResumeWatcher)
+    }
+
+    if snap.is_stale && !st.is_transitioning {
+        let now = awake.sys.epoch_secs()
+        if st.stale_since_secs == 0i64 {
+            st.stale_since_secs = now
+        } else if (now - st.stale_since_secs) >= 8i64 {
+            st.stale_since_secs = 0i64
+            st.is_transitioning = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: false, duration: "" })
+        }
+    } else {
+        st.stale_since_secs = 0i64
+    }
+
+    st.snap = move snap
+    st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+    sync_native_bar(st)
+}
+
+priv fn drain_worker_events(
+    mut st: AppState,
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    tx: std.sync.Sink<WorkerJob>,
+) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+    let batch: Vec<WorkerEvent> = std.sync.Shared.with_mutex(events, { mut q =>
+        let out: Vec<WorkerEvent> = []
+        for i in 0u64..q.len() { out.push(q[i].clone()) }
+        q.clear()
+        out
+    })
+    for i in 0u64..batch.len() {
+        match batch[i].clone() {
+            .Snap { snap, clear_busy } => apply_snapshot(mut st, move snap, clear_busy, tx),
+            .BusyChanged { busy } => { st.busy = busy },
+        }
+    }
+}
+
+priv fn drain_mac_cmds(
+    mut st: AppState,
+    tx: std.sync.Sink<WorkerJob>,
+) needs { awake_app.bridge.MacUiBridge } {
+    loop {
+        let cmd = awake_app.bridge.MacUiBridge.poll_cmd()
+        if cmd == awake_app.bridge.CMD_NONE { break }
+        if cmd == awake_app.bridge.CMD_CHECK {
+            dispatch_job(tx, WorkerJob.CheckState { reset_last_on: false })
+        } else if cmd == awake_app.bridge.CMD_DID_WAKE {
+            st.last_on = .None
+            dispatch_job(tx, WorkerJob.CheckState { reset_last_on: true })
+        } else if cmd == awake_app.bridge.CMD_WILL_SLEEP {
+            dispatch_job(tx, WorkerJob.RunSleepHook)
+        } else if cmd == awake_app.bridge.CMD_OPEN_WELCOME || cmd == awake_app.bridge.CMD_MAYBE_WELCOME {
+            awake_app.bridge.MacUiBridge.restore_status_item()
+            st.show_welcome = true
+            st.needs_focus_welcome = true
+            st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            dispatch_job(tx, WorkerJob.CheckState { reset_last_on: false })
+        } else if cmd == awake_app.bridge.CMD_SET_ON_INDEF {
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: true, duration: "" })
+        } else if cmd == awake_app.bridge.CMD_SET_ON_30M {
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: true, duration: "30m" })
+        } else if cmd == awake_app.bridge.CMD_SET_ON_1H {
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: true, duration: "1h" })
+        } else if cmd == awake_app.bridge.CMD_SET_ON_2H {
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: true, duration: "2h" })
+        } else if cmd == awake_app.bridge.CMD_SET_ON_4H {
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: true, duration: "4h" })
+        } else if cmd == awake_app.bridge.CMD_SET_OFF {
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: false, duration: "" })
+        } else if cmd == awake_app.bridge.CMD_SETUP_SUDO {
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetupSudo)
+        } else if cmd == awake_app.bridge.CMD_INSTALL_CLI {
+            dispatch_job(tx, WorkerJob.InstallCli)
+        } else if cmd == awake_app.bridge.CMD_TOGGLE_LOGIN {
+            dispatch_job(tx, WorkerJob.ToggleLogin)
+        } else if cmd == awake_app.bridge.CMD_HIDE_MENUBAR {
+            st.menu_bar_hidden = true
+        } else if cmd == awake_app.bridge.CMD_QUIT {
+            st.quit_requested = true
+        }
+    }
+}
+
+priv fn handle_msg(
+    mut st: AppState,
+    move msg: Msg,
+    tx: std.sync.Sink<WorkerJob>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    wake_r: i32,
+) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+    match move msg {
+        .WorkerReady => {
+            awake_app.bridge.drain_wake(wake_r)
+            drain_mac_cmds(mut st, tx)
+            drain_worker_events(mut st, events, tx)
+        },
+        .SafetyTick => {
+            st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            dispatch_job(tx, WorkerJob.CheckState { reset_last_on: false })
+        },
+        .CloseWelcome => {
+            st.show_welcome = false
+            st.needs_focus_welcome = false
+        },
+        .ToggleAwake => {
+            if st.busy { return }
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: !st.snap.is_on, duration: "" })
+        },
+        .SetDuration { spec } => {
+            if st.busy { return }
+            st.is_transitioning = true
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetAwake { on: true, duration: move spec })
+        },
+        .EnableGuard => {
+            if st.busy { return }
+            st.busy = true
+            dispatch_job(tx, WorkerJob.SetupSudo)
+        },
+        .InstallCli => {
+            dispatch_job(tx, WorkerJob.InstallCli)
+        },
+        .ToggleLogin => {
+            dispatch_job(tx, WorkerJob.ToggleLogin)
+        },
+        .QuitApp => {
+            st.quit_requested = true
+        },
+    }
+}
+
+// ============================================================================
+// Pure-Blood Metal GPU Setup & Status Window (`pkg/ui`)
+// ============================================================================
+
+priv fn draw_icon(mut v: ui.View<Msg>, key: str, sym: str, pt: f32, col: ui.Color) {
+    v.icon(key, sym, ui.Size { w: pt + 2.0, h: pt + 2.0 }, ui.IconSpec {
+        pt_size: pt,
+        weight: 1u8,
+        tint: ui.IconTint.Color { color: col },
+    })
+}
+
+priv fn status_headline(snap: StateSnapshot) -> str {
+    if snap.is_on {
+        if !snap.rem_text.is_empty() {
+            "Awake for ${snap.rem_text}"
+        } else {
+            "Awake until you turn it off"
+        }
+    } else if !snap.paused_reason.is_empty() {
+        "Paused: ${snap.paused_reason}"
+    } else {
+        "Off. Your Mac sleeps normally."
+    }
+}
+
+priv fn telemetry_subtitle(snap: StateSnapshot) -> str {
+    let parts: Vec<str> = []
+    if snap.has_battery && snap.batt_pct >= 0i32 {
+        let chg = if snap.on_ac { " (charging)" } else { "" }
+        parts.push("Battery ${snap.batt_pct}%${chg}")
+    }
+    if snap.temp_c >= 0i32 {
+        parts.push("${snap.temp_c}°C")
+    }
+    parts.push(if snap.lid_closed { "Lid closed" } else { "Lid open" })
+    std.text.join(parts, " · ")
+}
+
+priv fn draw_setup_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    done: Option<bool>,
+    title: str,
+    detail: str,
+    action_label: str,
+    action_msg: Option<Msg>,
+    st_row: ui.StyleId,
+    st_title: ui.StyleId,
+    st_detail: ui.StyleId,
+    st_btn: ui.StyleId,
+) {
+    let (sym, col) = match done {
+        .Some(true) => ("checkmark.circle.fill", c_green()),
+        .Some(false) => ("exclamationmark.circle.fill", c_orange()),
+        .None => ("info.circle.fill", c_sub()),
+    }
+    v.row(key, ui.Box { style: st_row, w: .Fill, h: .Hug, align: .Start, gap: 11.0 }, { mut v =>
+        v.col("$key-ic", ui.Box { w: .Fixed { pt: 18.0 }, h: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }, { mut v =>
+            draw_icon(mut v, "$key-sym", sym, 15.0, col)
+        })
+        v.col("$key-txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, { mut v =>
+            v.text("$key-t", title, st_title)
+            v.text("$key-d", detail, st_detail)
+        })
+        if action_msg is .Some(m) {
+            v.button_styled("$key-btn", action_label, st_btn, m.clone())
+        }
+    })
+}
+
+priv fn draw_welcome(st: AppState, mut v: ui.View<Msg>) {
+    let f_title = ui.Font { size_pt: 20.0, face: ui.FACE_BOLD }
+    let f_status = ui.Font { size_pt: 13.5, face: ui.FACE_MEDIUM }
+    let f_detail = ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR }
+    let f_row_title = ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
+    let f_row_detail = ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR }
+    let f_btn_lg = ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD }
+    let f_btn_sm = ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }
+
+    let st_root = v.style(ui.Style { bg: .Some(c_bg()) })
+    let st_title = v.style(ui.Style { color: .Some(c_white()), font: f_title })
+    let st_status_on = v.style(ui.Style { color: .Some(c_white()), font: f_status })
+    let st_status_off = v.style(ui.Style { color: .Some(c_sub()), font: f_status })
+    let st_detail = v.style(ui.Style { color: .Some(c_muted()), font: f_detail })
+    let st_row_title = v.style(ui.Style { color: .Some(c_white()), font: f_row_title })
+    let st_row_detail = v.style(ui.Style { color: .Some(c_sub()), font: f_row_detail })
+    let st_div = v.style(ui.Style { bg: .Some(c_divider()) })
+
+    let badge_bg = if st.snap.is_on { c_amber_soft() } else { c_card_hi() }
+    let badge_border = if st.snap.is_on { c_amber_ring() } else { c_border() }
+    let st_badge = v.style(ui.Style {
+        bg: .Some(badge_bg),
+        border: .Some(badge_border),
+        border_w: 1.0,
+        radius: 14.0,
+        corners: .Squircle,
+    })
+
+    let st_primary_on = v.style(ui.Style {
+        bg: .Some(c_slate_btn()),
+        hover_bg: .Some(c_slate_btn_hi()),
+        pressed_bg: .Some(c_card_press()),
+        border: .Some(c_border_hi()),
+        border_w: 1.0,
+        color: .Some(c_white()),
+        font: f_btn_lg,
+        radius: 10.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(16.0, 11.0),
+    })
+
+    let st_primary_off = v.style(ui.Style {
+        bg: .Some(c_amber()),
+        hover_bg: .Some(c_amber_hi()),
+        pressed_bg: .Some(c_amber_deep()),
+        color: .Some(c_ink_dark()),
+        font: f_btn_lg,
+        radius: 10.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(16.0, 11.0),
+    })
+
+    let st_timer_btn = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hi()),
+        pressed_bg: .Some(c_card_press()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        color: .Some(c_white()),
+        font: f_btn_sm,
+        radius: 8.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+
+    let st_card = v.style(ui.Style {
+        bg: .Some(c_card()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        radius: 12.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(14.0),
+    })
+
+    let st_row = v.style(ui.Style {})
+
+    let st_action_btn = v.style(ui.Style {
+        bg: .Some(c_card_hi()),
+        hover_bg: .Some(c_slate_btn_hi()),
+        pressed_bg: .Some(c_card_press()),
+        border: .Some(c_border_hi()),
+        border_w: 1.0,
+        color: .Some(c_white()),
+        font: f_btn_sm,
+        radius: 7.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+
+    let st_quit_btn = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hi()),
+        pressed_bg: .Some(c_card_press()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        color: .Some(c_sub()),
+        font: f_btn_sm,
+        radius: 7.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(11.0, 6.0),
+    })
+
+    let icon_sym = if st.snap.is_on {
+        "cup.and.heat.waves.fill"
+    } else if !st.snap.paused_reason.is_empty() {
+        "pause.circle.fill"
+    } else {
+        "cup.and.saucer.fill"
+    }
+    let icon_col = if st.snap.is_on {
+        c_amber_hi()
+    } else if !st.snap.paused_reason.is_empty() {
+        c_orange()
+    } else {
+        c_sub()
+    }
+
+    v.col("root", ui.Box { style: st_root, w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(22.0) }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseWelcome)
+
+        // Header: icon badge + status + live telemetry
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }, { mut v =>
+            v.col("badge", ui.Box { style: st_badge, w: .Fixed { pt: 54.0 }, h: .Fixed { pt: 54.0 }, align: .Center, justify: .Center }, { mut v =>
+                draw_icon(mut v, "hdr-cup", icon_sym, 26.0, icon_col)
+            })
+            v.col("hdr-txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, { mut v =>
+                v.text("hdr-name", "Awake", st_title)
+                v.text("hdr-st", status_headline(st.snap), if st.snap.is_on { st_status_on } else { st_status_off })
+                v.text("hdr-tel", telemetry_subtitle(st.snap), st_detail)
+            })
+        })
+
+        // Primary Toggle + Timer Presets
+        v.col("controls", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }, { mut v =>
+            let main_lbl = if st.busy {
+                "Updating..."
+            } else if st.snap.is_on {
+                "Turn Off"
+            } else {
+                "Keep Awake"
+            }
+            v.row("main-btn", ui.Box {
+                style: if st.snap.is_on { st_primary_on } else { st_primary_off },
+                w: .Fill,
+                h: .Hug,
+                align: .Center,
+                justify: .Center,
+                gap: 8.0,
+            }, { mut v =>
+                if st.busy {
+                    ui.kit.spinner(mut v, "busy-sp", 14.0, if st.snap.is_on { c_white() } else { c_ink_dark() })
+                }
+                v.text("main-btn-t", main_lbl, v.style(ui.Style {
+                    color: .Some(if st.snap.is_on { c_white() } else { c_ink_dark() }),
+                    font: f_btn_lg,
+                }))
+            })
+            v.on_click(Msg.ToggleAwake)
+
+            v.row("timers", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                let specs: Vec<str> = ["30m", "1h", "2h", "4h"]
+                for i in 0u64..specs.len() {
+                    let sp = specs[i]
+                    v.row("t-$sp", ui.Box { style: st_timer_btn, w: .Fill, h: .Hug, align: .Center, justify: .Center }, { mut v =>
+                        v.text("t-lbl-$sp", sp, st_row_title)
+                    })
+                    v.on_click(Msg.SetDuration { spec: sp.clone() })
+                }
+            })
+        })
+
+        // Setup & Integration Checklist Card
+        v.col("checklist", ui.Box { style: st_card, w: .Fill, h: .Hug, gap: 13.0 }, { mut v =>
+            draw_setup_row(
+                mut v,
+                "row-sudo",
+                .Some(st.snap.sudo_ready),
+                "Lid-closed sleep guard",
+                if st.snap.sudo_ready {
+                    "Installed. Closing the lid will not sleep this Mac while Awake is on."
+                } else {
+                    "One-time admin approval so Awake can stop lid-close sleep."
+                },
+                "Enable...",
+                if st.snap.sudo_ready { .None } else { .Some(Msg.EnableGuard) },
+                st_row,
+                st_row_title,
+                st_row_detail,
+                st_action_btn,
+            )
+
+            draw_setup_row(
+                mut v,
+                "row-menubar",
+                .Some(!st.menu_bar_hidden),
+                "Menu bar",
+                if st.menu_bar_hidden {
+                    "The cup icon is hidden, usually behind the camera notch when the menu bar is full. Hold Cmd and drag other icons out to make room."
+                } else {
+                    "Click the cup icon in the menu bar for timers and settings."
+                },
+                "",
+                .None,
+                st_row,
+                st_row_title,
+                st_row_detail,
+                st_action_btn,
+            )
+
+            draw_setup_row(
+                mut v,
+                "row-cc",
+                .None,
+                "Control Center",
+                "Open Control Center, click Edit Controls at the bottom, search for Awake and drag it in.",
+                "",
+                .None,
+                st_row,
+                st_row_title,
+                st_row_detail,
+                st_action_btn,
+            )
+
+            draw_setup_row(
+                mut v,
+                "row-cli",
+                .Some(st.snap.cli_ready),
+                "Command line",
+                if st.snap.cli_ready {
+                    "awake and asleep are installed."
+                } else {
+                    "Adds awake and asleep to ~/.local/bin."
+                },
+                "Install",
+                if st.snap.cli_ready { .None } else { .Some(Msg.InstallCli) },
+                st_row,
+                st_row_title,
+                st_row_detail,
+                st_action_btn,
+            )
+        })
+
+        v.rect("foot-div", ui.Box { style: st_div, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+        // Footer: Launch at login switch + Quit button
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, { mut v =>
+            ui.kit.switch(mut v, "sw-login", "Launch at login", st.snap.launch_at_login, Msg.ToggleLogin, .Dark)
+            v.button_styled("btn-quit", "Quit Awake", st_quit_btn, Msg.QuitApp)
+        })
+    })
+}
+
+// ============================================================================
+// Entrypoint
+// ============================================================================
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte('\n')
+    let raw: [u8] = out
+    let _ = try { std.sys.Stdio.write_out(raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_welcome_window(
+    mut st: AppState,
+    job_tx: std.sync.Sink<WorkerJob>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    wake_r: i32,
+) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(ui.app.QuitPolicy.Explicit)
+    r.set_idle_wait_ms(30_000u64)
+
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    let win_spec = ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard {
+            initial_size: ui.app.Size { w: 432.0, h: 520.0 },
+            min: .Some(ui.app.Size { w: 420.0, h: 490.0 }),
+            toolbar: ui.app.Toolbar.None,
+            close: ui.app.ClosePolicy.Ask,
+        },
+        theme: ui.tokens.Theme.Dark,
+    }
+
+    while st.show_welcome && !st.quit_requested && !r.should_exit() {
+        awake_app.bridge.drain_wake(wake_r)
+        drain_mac_cmds(mut st, job_tx)
+        drain_worker_events(mut st, events, job_tx)
+        if !st.show_welcome || st.quit_requested {
+            break
+        }
+
+        clean = false
+        r.sh.clear()
+        r.sh.window_with(ui.app.MAIN, "Awake", win_spec)
+        r.sh.on_close(Msg.CloseWelcome)
+        if wake_r >= 0i32 {
+            r.sh.fd(wake_r, Msg.WorkerReady)
+        }
+        r.sh.every("safety-tick", std.time.millis(30_000i64), Msg.SafetyTick)
+        r.reconcile_windows()
+
+        if st.needs_focus_welcome {
+            awake_app.bridge.MacUiBridge.enforce_accessory_and_front(1i32)
+            st.needs_focus_welcome = false
+        }
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                },
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_welcome(st, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                },
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut st, move msg, job_tx, events, wake_r)
+                    if st.quit_requested || !st.show_welcome {
+                        r.request_quit()
+                    }
+                    pump = r.end_on_any(slot, move sink)
+                },
+                .ShellChange { .. } => {
+                    pump = .Done
+                },
+            }
+        }
+        clean = true
+        if r.should_exit() || st.quit_requested || !st.show_welcome { break }
+    }
+    awake_app.bridge.MacUiBridge.enforce_accessory_and_front(0i32)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide {
+        std.tasks.PoolTasks,
+        awake.sys.SysMac,
+        awake_app.bridge.MacWorkerBridge,
+        awake_app.bridge.MacUiBridge,
+        ui.WindowHost,
+    } {
+        let cfg = awake.state.load_config()
+        let args = std.os.args()
+        let force_welcome = false
+
+        for i in 0u64..args.len() {
+            let a = args[i]
+            if a == "--lock" {
+                awake.sys.lock_screen()
+                return 0u8
+            }
+            if a == "--reload" {
+                let on = awake.state.caffeinate_pid(cfg).is_some() && awake.sys.sleep_disabled()
+                awake.sys.set_clamshell_disabled(on)
+                awake_app.bridge.MacWorkerBridge.reload_controls(350i32)
+                return 0u8
+            }
+            if a == "--version" || a == "-v" {
+                println_out("Awake.app ${awake.state.VERSION}")
+                return 0u8
+            }
+            if a == "--help" || a == "-h" {
+                println_out("Awake.app ${awake.state.VERSION} (Blood + Metal)")
+                println_out("  --lock      lock screen immediately")
+                println_out("  --reload    refresh Control Center widget")
+                println_out("  --welcome   open the setup and status window on launch")
+                return 0u8
+            }
+            if a == "--welcome" || a == "--show" {
+                force_welcome = true
+            }
+        }
+
+        let _ = awake.sys.ensure_cache_dir(cfg.cache_dir)
+
+        let (wake_r, wake_w) = awake_app.bridge.open_wake_pipe()
+        defer awake_app.bridge.close_wake_pipe(wake_r, wake_w)
+
+        awake_app.bridge.init_app(cfg.cache_dir, force_welcome)
+        defer awake_app.bridge.MacUiBridge.shutdown()
+
+        let init_snap = read_snapshot(cfg)
+        let st = AppState {
+            snap: move init_snap,
+            show_welcome: force_welcome,
+            needs_focus_welcome: force_welcome,
+            menu_bar_hidden: awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32,
+            busy: false,
+            last_on: .None,
+            was_clamshell_closed: awake.sys.lid_closed(),
+            stale_since_secs: 0i64,
+            is_transitioning: false,
+            quit_requested: false,
+        }
+        sync_native_bar(st)
+
+        let events = std.sync.Shared.new_mutex<Vec<WorkerEvent>>([])
+        defer std.sync.Shared.release_mutex(move events)
+
+        let job_ch = std.sync.Channel.unbounded<WorkerJob>()
+        defer std.sync.Channel.release(move job_ch)
+        let job_tx = job_ch.sink()
+        defer std.sync.Sink.release(move job_tx)
+
+        let _ = job_tx.try_send(WorkerJob.CheckState { reset_last_on: true })
+
+        let exit_code: u8 = 0u8
+        job_ch.with_receiver { job_rx =>
+            scope {
+                let worker_t = fork {
+                    let c = cfg.clone()
+                    let rx = job_rx.share()
+                    let ev = events.share()
+                    defer std.sync.Receiver.release(move rx)
+                    defer std.sync.Shared.release_mutex(move ev)
+                    run_worker(c, rx, ev, wake_w)
+                }
+
+                let last_tick_secs = awake.sys.epoch_secs()
+
+                // Zero-overhead menu-bar event loop when Welcome window is closed;
+                // opens Metal `ui.app.Runner` strictly on demand when Welcome is shown.
+                while !st.quit_requested {
+                    awake_app.bridge.drain_wake(wake_r)
+                    drain_mac_cmds(mut st, job_tx)
+                    drain_worker_events(mut st, events, job_tx)
+                    if st.quit_requested { break }
+
+                    if st.show_welcome {
+                        run_welcome_window(mut st, job_tx, events, wake_r)
+                        last_tick_secs = awake.sys.epoch_secs()
+                        continue
+                    }
+
+                    let now_s = awake.sys.epoch_secs()
+                    if (now_s - last_tick_secs) >= 30i64 {
+                        last_tick_secs = now_s
+                        st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+                        dispatch_job(job_tx, WorkerJob.CheckState { reset_last_on: false })
+                    }
+
+                    let wait_ms = (30i64 - (now_s - last_tick_secs)) * 1000i64
+                    let clamped_ms = if wait_ms < 1000i64 { 1000i32 } else if wait_ms > 30_000i64 { 30_000i32 } else { wait_ms.to_i32() }
+                    awake_app.bridge.MacUiBridge.wait_events(clamped_ms)
+                }
+
+                let _ = job_tx.try_send(WorkerJob.Shutdown)
+                job_tx.close()
+                std.tasks.Task.join_ok(move worker_t)
+            }
+        }
+        exit_code
+    }
+}

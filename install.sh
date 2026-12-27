@@ -81,7 +81,7 @@ if [ -n "${0:-}" ] && [ -f "$0" ]; then
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 fi
 
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/awake" ] && [ -d "$SCRIPT_DIR/control" ]; then
+if [ -n "$SCRIPT_DIR" ] && [ -d "$SCRIPT_DIR/control" ] && { [ -f "$SCRIPT_DIR/workspace.blood" ] || [ -f "$SCRIPT_DIR/awake" ]; }; then
   SRC_DIR="$SCRIPT_DIR"
   LOCAL_CHECKOUT=1
 else
@@ -92,7 +92,7 @@ else
     "$REPO_TARBALL" -o "$WORK/awake.tar.gz"
   tar -xzf "$WORK/awake.tar.gz" -C "$WORK"
   SRC_DIR="$(find "$WORK" -mindepth 1 -maxdepth 1 -type d -name 'awake-*' | head -1)"
-  [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/awake" ] || fail "Downloaded archive did not contain awake."
+  [ -n "$SRC_DIR" ] || fail "Downloaded archive did not contain awake."
 fi
 
 safe_dir "$CACHE_DIR"
@@ -101,19 +101,6 @@ safe_dir "$INSTALL_BIN_DIR"
 if [ "$APP_DIR" != "/Applications" ]; then
   safe_dir "$APP_DIR"
 fi
-
-# Install CLI script
-if [ "$LOCAL_CHECKOUT" = 1 ]; then
-  chmod +x "$SRC_DIR/awake"
-  xattr -d com.apple.quarantine "$SRC_DIR/awake" 2>/dev/null || true
-  ln -sf "$SRC_DIR/awake" "$INSTALL_BIN_DIR/awake"
-else
-  safe_dir "$SHARE_DIR"
-  install -m 0755 "$SRC_DIR/awake" "$SHARE_DIR/awake"
-  xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
-  ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
-fi
-ln -sf awake "$INSTALL_BIN_DIR/asleep"
 
 # Check existing Awake.app bundle identifier before replacing
 if [ -e "$APP_BUNDLE" ] || [ -L "$APP_BUNDLE" ]; then
@@ -127,37 +114,40 @@ if [ -e "$APP_BUNDLE" ] || [ -L "$APP_BUNDLE" ]; then
   esac
 fi
 
-# Build Awake.app from source if full Xcode is active, else download release bundle
 BUILT_APP=""
-TEAM=""
-if xcodebuild -version >/dev/null 2>&1; then
-  TEAM="${DEVELOPMENT_TEAM:-}"
-  if [ -z "$TEAM" ]; then
-    CERT_CN="$(security find-identity -v -p codesigning 2>/dev/null \
-      | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -1 || true)"
-    if [ -n "$CERT_CN" ]; then
-      TEAM="$(security find-certificate -c "$CERT_CN" -p 2>/dev/null \
-        | openssl x509 -noout -subject 2>/dev/null \
-        | sed -n 's/.*OU=\([A-Z0-9]\{10\}\).*/\1/p' | head -1 || true)"
-    fi
-  fi
-  if [ -n "$TEAM" ]; then
-    printf 'Building Awake.app (Control Center + Menu Bar) with local Apple Development team...\n'
-    if (cd "$SRC_DIR/control" && xcodebuild -project Awake.xcodeproj -scheme Awake -configuration Release \
-      -destination "platform=macOS,arch=$(uname -m)" \
-      -derivedDataPath "$WORK/derived" DEVELOPMENT_TEAM="$TEAM" -quiet build 2>/dev/null); then
-      BUILT_APP="$WORK/derived/Build/Products/Release/Awake.app"
-    fi
-  else
-    printf 'Building Awake.app (Menu Bar + CLI) with ad-hoc signing...\n'
-    if (cd "$SRC_DIR/control" && xcodebuild -project Awake.xcodeproj -scheme Awake -configuration Release \
-      -destination "platform=macOS,arch=$(uname -m)" \
-      -derivedDataPath "$WORK/derived" CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" AD_HOC_CODE_SIGNING_ALLOWED=YES -quiet build 2>/dev/null); then
-      BUILT_APP="$WORK/derived/Build/Products/Release/Awake.app"
-    fi
+BUILT_CLI=""
+
+# Build native Blood CLI + Metal Awake.app from source when Blood toolchain is available
+export PATH="$HOME/.blood/bin:$PATH"
+if [ "$LOCAL_CHECKOUT" = 1 ] && [ -x "$SRC_DIR/scripts/build-blood.sh" ] && command -v blood >/dev/null 2>&1; then
+  printf 'Building native Blood Awake CLI + Metal Awake.app...\n'
+  if "$SRC_DIR/scripts/build-blood.sh"; then
+    BUILT_CLI="$SRC_DIR/build/awake"
+    BUILT_APP="$SRC_DIR/build/Awake.app"
   fi
 fi
 
+# Install CLI binary (native Blood binary if built, else fallback script)
+if [ -n "$BUILT_CLI" ] && [ -x "$BUILT_CLI" ]; then
+  safe_dir "$SHARE_DIR"
+  install -m 0755 "$BUILT_CLI" "$SHARE_DIR/awake"
+  xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
+  ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
+elif [ -f "$SRC_DIR/awake" ]; then
+  if [ "$LOCAL_CHECKOUT" = 1 ]; then
+    chmod +x "$SRC_DIR/awake"
+    xattr -d com.apple.quarantine "$SRC_DIR/awake" 2>/dev/null || true
+    ln -sf "$SRC_DIR/awake" "$INSTALL_BIN_DIR/awake"
+  else
+    safe_dir "$SHARE_DIR"
+    install -m 0755 "$SRC_DIR/awake" "$SHARE_DIR/awake"
+    xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
+    ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
+  fi
+fi
+ln -sf awake "$INSTALL_BIN_DIR/asleep"
+
+# Download prebuilt Awake.app release bundle if not built locally
 if { [ -z "$BUILT_APP" ] || [ ! -d "$BUILT_APP" ]; } && [ "$(uname -m)" = "arm64" ]; then
   printf 'Downloading prebuilt Awake.app release bundle...\n'
   if curl --location --proto '=https' --proto-redir '=https' \

@@ -29,33 +29,17 @@ if [ -n "$DEV_ID_CERT" ] && [ -z "$DEV_ID_TEAM" ]; then
   DEV_ID_TEAM="$(printf '%s\n' "$DEV_ID_CERT" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -1 || true)"
 fi
 
-cd "$ROOT/control"
+cd "$ROOT"
 
 if [ -n "$DEV_ID_CERT" ] && [ -n "$DEV_ID_TEAM" ]; then
-  echo "Building production Awake.app v$VERSION signed with Developer ID ($DEV_ID_TEAM)..."
-  xcodebuild -project Awake.xcodeproj -scheme Awake -configuration Release \
-    -destination "platform=macOS,arch=arm64" \
-    -derivedDataPath "$WORK/derived" \
-    DEVELOPMENT_TEAM="$DEV_ID_TEAM" \
-    CODE_SIGN_IDENTITY="$DEV_ID_CERT" \
-    OTHER_CODE_SIGN_FLAGS="--timestamp" \
-    CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
-    MARKETING_VERSION="$VERSION" -quiet build
+  echo "Building production Blood Awake.app v$VERSION signed with Developer ID ($DEV_ID_TEAM)..."
+  AWAKE_SIGN_IDENTITY="$DEV_ID_CERT" AWAKE_TEAM_ID="$DEV_ID_TEAM" "$ROOT/scripts/build-blood.sh"
 else
-  echo "Building Awake.app v$VERSION (ad-hoc signed)..."
-  xcodebuild -project Awake.xcodeproj -scheme Awake -configuration Release \
-    -destination "platform=macOS,arch=arm64" \
-    -derivedDataPath "$WORK/derived" \
-    CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" AD_HOC_CODE_SIGNING_ALLOWED=YES \
-    MARKETING_VERSION="$VERSION" -quiet build
-  xattr -cr "$WORK/derived/Build/Products/Release/Awake.app"
-  codesign --force --sign - \
-    --entitlements "$ROOT/control/Widget/AwakeControl.entitlements" \
-    "$WORK/derived/Build/Products/Release/Awake.app/Contents/PlugIns/AwakeControl.appex"
-  codesign --force --sign - "$WORK/derived/Build/Products/Release/Awake.app"
+  echo "Building Blood Awake.app v$VERSION (ad-hoc signed)..."
+  "$ROOT/scripts/build-blood.sh"
 fi
 
-APP_BUNDLE="$WORK/derived/Build/Products/Release/Awake.app"
+APP_BUNDLE="$ROOT/build/Awake.app"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 # Notarize and staple Awake.app first if notarytool credentials are unlocked

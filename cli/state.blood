@@ -1,0 +1,205 @@
+/// Awake configuration, cache state schema (~/.cache/awake/), duration helpers,
+/// safety threshold evaluation (battery, lid temp, thermal pressure + hysteresis), and hooks.
+namespace awake.state
+
+pub const VERSION: str = "1.0.2"
+
+pub struct Config {
+    pub home: str
+    pub cache_dir: str
+    pub pid_file: str
+    pub watch_file: str
+    pub paused_file: str
+    pub until_file: str
+    pub last_stop_file: str
+    pub sleep_disabled_file: str
+    pub hook_file: str
+    pub min_battery: i32
+    pub min_battery_lid: i32
+    pub max_batt_temp_lid: i32
+    pub max_thermal_lid: i32
+    pub lock_idle_secs: i64
+}
+
+priv fn env_i32(name: str, fallback: i32) -> i32 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return try { std.num.parse_i64(trimmed)?.to_i32() } catch {
+                std.Malformed {} => fallback
+                std.Overflow {} => fallback
+            }
+        }
+    }
+    fallback
+}
+
+priv fn env_i64(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed {} => fallback
+                std.Overflow {} => fallback
+            }
+        }
+    }
+    fallback
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, awake.sys.SysMac } {
+    let home = awake.sys.home_dir()
+    let cache = "$home/.cache/awake"
+    Config {
+        home: home.clone(),
+        cache_dir: cache.clone(),
+        pid_file: "$cache/caffeinate.pid",
+        watch_file: "$cache/watch.pid",
+        paused_file: "$cache/paused",
+        until_file: "$cache/until",
+        last_stop_file: "$cache/last_stop",
+        sleep_disabled_file: "$cache/sleepdisabled",
+        hook_file: "$home/.config/awake/on-sleep",
+        min_battery: env_i32("AWAKE_MIN_BATTERY", 10i32),
+        min_battery_lid: env_i32("AWAKE_MIN_BATTERY_LID", 10i32),
+        max_batt_temp_lid: env_i32("AWAKE_MAX_BATT_TEMP_LID", 40i32),
+        max_thermal_lid: env_i32("AWAKE_MAX_THERMAL_LID", 1i32),
+        lock_idle_secs: env_i64("AWAKE_LOCK_IDLE", 600i64),
+    }
+}
+
+/// Parses `<digits>[s|m|h]` (case-insensitive; bare digits mean minutes).
+/// Returns `.None` on invalid input or zero.
+pub fn parse_seconds(spec: str) -> Option<i64> {
+    let raw: [u8] = spec
+    let len = raw.len()
+    if len == 0u64 { return .None }
+
+    let last = raw[len - 1u64]
+    let mult: i64 = 60i64
+    let digits_end = len
+    if last == 's' || last == 'S' {
+        mult = 1i64
+        digits_end = len - 1u64
+    } else if last == 'm' || last == 'M' {
+        mult = 60i64
+        digits_end = len - 1u64
+    } else if last == 'h' || last == 'H' {
+        mult = 3600i64
+        digits_end = len - 1u64
+    }
+
+    if digits_end == 0u64 { return .None }
+    for i in 0u64..digits_end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return .None }
+    }
+    let num_str = spec[0..digits_end]
+    let n = try { std.num.parse_i64(num_str)? } catch {
+        std.Malformed {} => return .None
+        std.Overflow {} => return .None
+    }
+    if n <= 0i64 { return .None }
+    if n > (std.i64.MAX / mult) { return .None }
+    .Some(n * mult)
+}
+
+/// Formats seconds identically to the original `awake` CLI.
+pub fn fmt_duration(s: i64) -> str {
+    if s <= 0i64 {
+        "0s"
+    } else if s % 3600i64 == 0i64 {
+        "${s / 3600i64}h"
+    } else if s >= 3600i64 {
+        "${s / 3600i64}h ${((s % 3600i64) + 59i64) / 60i64}m"
+    } else if s % 60i64 == 0i64 {
+        "${s / 60i64}m"
+    } else if s >= 60i64 {
+        "${s / 60i64}m ${s % 60i64}s"
+    } else {
+        "${s}s"
+    }
+}
+
+pub fn read_pid_file(path: str) -> Option<i32> needs { awake.sys.SysMac } {
+    let .Some(text) = awake.sys.read_trimmed(path) else { return .None }
+    if text.is_empty() { return .None }
+    let v = try { std.num.parse_i64(text)? } catch {
+        std.Malformed {} => return .None
+        std.Overflow {} => return .None
+    }
+    if v <= 1i64 || v > 2147483647i64 { return .None }
+    .Some(v.to_i32())
+}
+
+pub fn live_pid(path: str) -> Option<i32> needs { awake.sys.SysMac } {
+    let .Some(pid) = read_pid_file(path) else { return .None }
+    if awake.sys.pid_alive(pid) { .Some(pid) } else { .None }
+}
+
+pub fn caffeinate_pid(cfg: Config) -> Option<i32> needs { awake.sys.SysMac } {
+    let .Some(pid) = live_pid(cfg.pid_file) else { return .None }
+    if awake.sys.is_caffeinate_pid(pid) { .Some(pid) } else { .None }
+}
+
+pub fn read_until_ts(cfg: Config) -> Option<i64> needs { awake.sys.SysMac } {
+    let .Some(text) = awake.sys.read_trimmed(cfg.until_file) else { return .None }
+    if text.is_empty() { return .None }
+    let v = try { std.num.parse_i64(text)? } catch {
+        std.Malformed {} => return .None
+        std.Overflow {} => return .None
+    }
+    if v <= 0i64 { return .None }
+    .Some(v)
+}
+
+pub fn stop_watcher(cfg: Config) needs { awake.sys.SysMac } {
+    if live_pid(cfg.watch_file) is .Some(pid) {
+        awake.sys.kill_pid(pid, false)
+    }
+    awake.sys.unlink(cfg.watch_file)
+}
+
+pub fn enable_lid(prompt: awake.sys.PmsetPrompt) -> bool needs { awake.sys.SysMac } {
+    awake.sys.set_clamshell_disabled(true)
+    if awake.sys.sleep_disabled() { return true }
+    awake.sys.pmset_disablesleep(true, prompt)
+}
+
+pub fn restore_lid(prompt: awake.sys.PmsetPrompt) -> bool needs { awake.sys.SysMac } {
+    awake.sys.set_clamshell_disabled(false)
+    if !awake.sys.sleep_disabled() { return true }
+    awake.sys.pmset_disablesleep(false, prompt)
+}
+
+pub fn run_sleep_hook(cfg: Config, mode: str) needs { awake.sys.SysMac } {
+    awake.sys.run_hook(cfg.hook_file, mode)
+}
+
+/// Returns why Awake should pause or stay paused, or `.None` when safe.
+/// When `hyst` is true, applies resume hysteresis (+4% battery floor, -2C temp ceiling).
+pub fn stop_reason(cfg: Config, hyst: bool) -> Option<str> needs { awake.sys.SysMac } {
+    let closed = awake.sys.lid_closed()
+    let floor = if closed { cfg.min_battery_lid } else { cfg.min_battery }
+    if hyst { floor += 4i32 }
+
+    let batt = awake.sys.battery_telemetry()
+    if batt.has_battery && !batt.on_ac && batt.percent >= 0i32 && batt.percent <= floor {
+        return .Some("battery at ${batt.percent}%")
+    }
+    if !closed {
+        return .None
+    }
+
+    let temp_limit = cfg.max_batt_temp_lid - (if hyst { 2i32 } else { 0i32 })
+    if batt.temp_c >= 0i32 && batt.temp_c >= temp_limit {
+        return .Some("lid closed and battery at ${batt.temp_c}C")
+    }
+
+    let level = awake.sys.thermal_pressure()
+    if level >= cfg.max_thermal_lid {
+        return .Some("lid closed and thermal pressure level $level")
+    }
+
+    .None
+}

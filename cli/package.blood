@@ -1,0 +1,14 @@
+Package {
+    name: "awake"
+    entry: "awake.main"
+    ffi: Ffi {
+        symbols: [
+            "awake_sys_*",
+        ]
+        macos: Link {
+            c_sources: ["sys_mac.m"]
+            c_flags: ["-std=gnu11", "-fobjc-arc", "-O2", "-w"]
+            frameworks: ["Foundation", "IOKit", "CoreFoundation"]
+        }
+    }
+}

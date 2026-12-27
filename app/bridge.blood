@@ -1,0 +1,115 @@
+/// Blood FFI declarations for `Awake.app` macOS menu bar, self-pipe wakeup, and AppKit helpers.
+namespace awake_app.bridge
+
+pub const CMD_NONE: i32 = 0i32
+pub const CMD_CHECK: i32 = 1i32
+pub const CMD_DID_WAKE: i32 = 2i32
+pub const CMD_WILL_SLEEP: i32 = 3i32
+pub const CMD_OPEN_WELCOME: i32 = 4i32
+pub const CMD_SET_ON_INDEF: i32 = 5i32
+pub const CMD_SET_ON_30M: i32 = 6i32
+pub const CMD_SET_ON_1H: i32 = 7i32
+pub const CMD_SET_ON_2H: i32 = 8i32
+pub const CMD_SET_ON_4H: i32 = 9i32
+pub const CMD_SET_OFF: i32 = 10i32
+pub const CMD_SETUP_SUDO: i32 = 11i32
+pub const CMD_INSTALL_CLI: i32 = 12i32
+pub const CMD_TOGGLE_LOGIN: i32 = 13i32
+pub const CMD_HIDE_MENUBAR: i32 = 14i32
+pub const CMD_QUIT: i32 = 15i32
+pub const CMD_MAYBE_WELCOME: i32 = 16i32
+
+/// Thread-safe wakeup pipe, CLI execution, Touch ID sudo installer, and status queries.
+pub shareable extern service MacWorkerBridge {
+    fn wake_pipe_open(mut out_fds: [i32]) -> i32 = "awake_mac_wake_pipe_open"
+    fn wake_signal(wfd: i32) = "awake_mac_wake_signal"
+    fn wake_drain(rfd: i32) = "awake_mac_wake_drain"
+    fn wake_pipe_close(rfd: i32, wfd: i32) = "awake_mac_wake_pipe_close"
+    fn reload_controls(pump_ms: i32) = "awake_mac_reload_controls"
+    fn is_launch_at_login() -> i32 = "awake_mac_is_launch_at_login"
+    fn toggle_launch_at_login() -> i32 = "awake_mac_toggle_launch_at_login"
+    fn is_sudo_installed() -> i32 = "awake_mac_is_sudo_installed"
+    fn is_cli_installed() -> i32 = "awake_mac_is_cli_installed"
+    fn run_cli(arg: [u8]) -> i32 = "awake_mac_run_cli"
+    fn install_sudo_interactive() -> i32 = "awake_mac_install_sudo_interactive"
+    fn install_cli_symlinks() -> i32 = "awake_mac_install_cli_symlinks"
+}
+
+/// Main-thread-only AppKit status item, NSMenu, and window focus helpers.
+pub extern service MacUiBridge {
+    fn init(cache_dir: [u8], force_welcome: i32) = "awake_mac_init"
+    fn wait_events(timeout_ms: i32) = "awake_mac_wait_events"
+    fn shutdown() = "awake_mac_shutdown"
+    fn poll_cmd() -> i32 = "awake_mac_poll_cmd"
+    fn sync_ui(flags: [i32], rem: [u8], paused: [u8], last_stop: [u8]) = "awake_mac_sync_ui"
+    fn enforce_accessory_and_front(bring_front: i32) = "awake_mac_enforce_accessory_and_front"
+    fn is_status_item_hidden() -> i32 = "awake_mac_is_status_item_hidden"
+    fn restore_status_item() = "awake_mac_restore_status_item"
+}
+
+pub fn open_wake_pipe() -> (i32, i32) needs { MacWorkerBridge } {
+    let fds: Vec<i32> = [-1i32, -1i32]
+    if MacWorkerBridge.wake_pipe_open(mut fds) == 0i32 {
+        (fds[0], fds[1])
+    } else {
+        (-1i32, -1i32)
+    }
+}
+
+pub fn signal_wake(wfd: i32) needs { MacWorkerBridge } {
+    MacWorkerBridge.wake_signal(wfd)
+}
+
+pub fn drain_wake(rfd: i32) needs { MacWorkerBridge } {
+    MacWorkerBridge.wake_drain(rfd)
+}
+
+pub fn close_wake_pipe(rfd: i32, wfd: i32) needs { MacWorkerBridge } {
+    MacWorkerBridge.wake_pipe_close(rfd, wfd)
+}
+
+pub fn run_cli(arg: str) -> i32 needs { MacWorkerBridge } {
+    let raw: [u8] = arg
+    MacWorkerBridge.run_cli(raw)
+}
+
+pub fn init_app(cache_dir: str, force_welcome: bool) needs { MacUiBridge } {
+    let raw: [u8] = cache_dir
+    MacUiBridge.init(raw, if force_welcome { 1i32 } else { 0i32 })
+}
+
+pub struct MenuBarSync {
+    pub is_on: bool
+    pub is_paused: bool
+    pub sudo_ready: bool
+    pub cli_ready: bool
+    pub launch_at_login: bool
+    pub lid_closed: bool
+    pub has_battery: bool
+    pub on_ac: bool
+    pub batt_pct: i32
+    pub temp_c: i32
+    pub rem: str
+    pub paused_reason: str
+    pub last_stop: str
+}
+
+pub fn sync_menu_bar(s: MenuBarSync) needs { MacUiBridge } {
+    let flags: Vec<i32> = [
+        if s.is_on { 1i32 } else { 0i32 },
+        if s.is_paused { 1i32 } else { 0i32 },
+        if s.sudo_ready { 1i32 } else { 0i32 },
+        if s.cli_ready { 1i32 } else { 0i32 },
+        if s.launch_at_login { 1i32 } else { 0i32 },
+        if s.lid_closed { 1i32 } else { 0i32 },
+        if s.has_battery { 1i32 } else { 0i32 },
+        if s.on_ac { 1i32 } else { 0i32 },
+        s.batt_pct,
+        s.temp_c,
+    ]
+    let f_raw: [i32] = flags
+    let r_raw: [u8] = s.rem
+    let p_raw: [u8] = s.paused_reason
+    let l_raw: [u8] = s.last_stop
+    MacUiBridge.sync_ui(f_raw, r_raw, p_raw, l_raw)
+}

@@ -138,8 +138,25 @@ priv fn is_safety_reason(reason: str) -> bool {
     reason.starts_with("battery") || reason.starts_with("lid closed and")
 }
 
-/// Runs inside the daemonized watcher child process.
-/// Uses Darwin kqueue (EVFILT_PROC on caffeinate + EVFILT_VNODE on cache dir) with a 2s tick.
+@derive(Copy, Eq)
+priv enum LaunchResult {
+    Started
+    Failed
+}
+
+priv fn unlink_own_watch_file(cfg: awake.state.Config, self_pid: i32) needs { awake.sys.SysMac } {
+    match awake.state.read_pid_file(cfg.watch_file) {
+        .Some(rp) => {
+            if rp == self_pid {
+                awake.sys.unlink(cfg.watch_file)
+            }
+        },
+        .None => awake.sys.unlink(cfg.watch_file),
+    }
+}
+
+/// Runs inside the spawned watcher child process (`awake --_watch <caff_pid> <can_resume> <end_ts>`).
+/// Uses Darwin kqueue (EVFILT_PROC in Phase 1; EVFILT_VNODE in Phase 2) paced by CLOCK_MONOTONIC.
 priv fn run_watcher_loop(
     cfg: awake.state.Config,
     initial_pid: i32,
@@ -147,6 +164,7 @@ priv fn run_watcher_loop(
     end_ts: i64,
 ) needs { awake.sys.SysMac } {
     awake.sys.install_term_handler()
+    let self_pid = awake.sys.getpid()
     let kq = awake.sys.kqueue_open()
     let dir_fd = awake.sys.open_evtonly(cfg.cache_dir)
     defer {
@@ -156,21 +174,29 @@ priv fn run_watcher_loop(
 
     let pid = initial_pid
     let can_resume = initial_can_resume
-    let n: i64 = 0i64
     let hot: i32 = 0i32
     let was_closed = awake.sys.lid_closed()
     let reason = ""
 
     loop {
+        awake.sys.reap_children()
         if awake.sys.term_requested() { return }
 
-        // Phase 1: Monitor active caffeinate
+        // Phase 1: Monitor active caffeinate (EVFILT_PROC only, no EVFILT_VNODE)
         if pid > 0i32 {
             reason = ""
-            while awake.sys.pid_alive(pid) {
-                let mask = awake.sys.kqueue_wait(kq, pid, dir_fd, 2000i32)
-                if awake.sys.term_requested() || (mask & 4i32) != 0i32 { return }
-                if (mask & 1i32) != 0i32 || !awake.sys.pid_alive(pid) { break }
+            let last_slow_check_ms = awake.sys.monotonic_ms()
+            while awake.sys.pid_alive(pid) && awake.sys.is_caffeinate_pid(pid) {
+                awake.sys.reap_children()
+                let mask = awake.sys.kqueue_wait(kq, pid, -1i32, 2000i32)
+                awake.sys.reap_children()
+                if awake.sys.term_requested() || (mask & 4i32) != 0i32 {
+                    awake.sys.kqueue_delete_proc(kq, pid)
+                    return
+                }
+                if (mask & 1i32) != 0i32 || !awake.sys.pid_alive(pid) || !awake.sys.is_caffeinate_pid(pid) {
+                    break
+                }
 
                 let now = awake.sys.epoch_secs()
                 if end_ts > 0i64 && now >= end_ts {
@@ -186,8 +212,9 @@ priv fn run_watcher_loop(
                 }
                 was_closed = closed
 
-                n += 1i64
-                if n % 15i64 == 0i64 {
+                let mono_now = awake.sys.monotonic_ms()
+                if (mono_now - last_slow_check_ms) >= 30_000i64 {
+                    last_slow_check_ms = mono_now
                     if cfg.lock_idle_secs > 0i64 && !awake.sys.console_locked() {
                         if awake.sys.hid_idle_secs() is .Some(idle_s) {
                             if idle_s >= cfg.lock_idle_secs && !awake.sys.other_display_assertion(pid) {
@@ -216,6 +243,8 @@ priv fn run_watcher_loop(
                 }
             }
 
+            awake.sys.kqueue_delete_proc(kq, pid)
+
             // If another awake session replaced our pidfile, exit cleanly without touching it.
             let recorded_pid = awake.state.read_pid_file(cfg.pid_file)
             if !(recorded_pid is .Some(rp)) || rp != pid {
@@ -225,11 +254,11 @@ priv fn run_watcher_loop(
             let now_stamp = awake.sys.format_stamp_now()
             let stamp = if reason.is_empty() { now_stamp.clone() } else { "${reason}, ${now_stamp}" }
 
-            if reason.is_empty() || !can_resume || !awake.sys.pid_alive(pid) {
+            if reason.is_empty() || !can_resume || !awake.sys.pid_alive(pid) || !awake.sys.is_caffeinate_pid(pid) {
                 awake.sys.unlink(cfg.pid_file)
                 awake.sys.unlink(cfg.paused_file)
                 awake.sys.unlink(cfg.until_file)
-                awake.sys.unlink(cfg.watch_file)
+                unlink_own_watch_file(cfg, self_pid)
                 if !reason.is_empty() {
                     let _ = awake.sys.write_atomic(cfg.last_stop_file, stamp)
                 }
@@ -243,6 +272,7 @@ priv fn run_watcher_loop(
                 if !is_safety_reason(reason) {
                     awake.state.run_sleep_hook(cfg, "idle")
                 }
+                awake.sys.reap_children()
                 return
             }
 
@@ -251,6 +281,7 @@ priv fn run_watcher_loop(
             let _ = awake.sys.write_atomic(cfg.paused_file, stamp)
             awake.sys.unlink(cfg.pid_file)
             awake.sys.kill_pid(pid, true)
+            awake.sys.reap_children()
             if awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive) {
                 awake.sys.notify("Paused: ${reason}. Will resume when calm.")
             } else {
@@ -260,21 +291,37 @@ priv fn run_watcher_loop(
             pid = 0i32
         }
 
-        // Phase 2: Wait while paused until calm (with hysteresis)
+        // Phase 2: Wait while paused until calm (2s monotonic hysteresis; EVFILT_VNODE wakes on paused_file removal)
         let calm: i32 = 0i32
+        let next_tick_ms = awake.sys.monotonic_ms() + 2000i64
         while awake.sys.file_exists_regular(cfg.paused_file) {
-            let mask = awake.sys.kqueue_wait(kq, 0i32, dir_fd, 2000i32)
-            if awake.sys.term_requested() || (mask & 4i32) != 0i32 { return }
+            awake.sys.reap_children()
+            let mono_now = awake.sys.monotonic_ms()
+            let rem_ms = next_tick_ms - mono_now
+            let wait_ms = if rem_ms <= 0i64 { 10i32 } else if rem_ms > 2000i64 { 2000i32 } else { rem_ms.to_i32() }
+            let mask = awake.sys.kqueue_wait(kq, 0i32, dir_fd, wait_ms)
+            awake.sys.reap_children()
+            if awake.sys.term_requested() || (mask & 4i32) != 0i32 {
+                awake.sys.kqueue_delete_vnode(kq, dir_fd)
+                return
+            }
             if !awake.sys.file_exists_regular(cfg.paused_file) { break }
 
             let now = awake.sys.epoch_secs()
             if end_ts > 0i64 && now >= end_ts {
+                awake.sys.kqueue_delete_vnode(kq, dir_fd)
                 awake.sys.unlink(cfg.paused_file)
                 awake.sys.unlink(cfg.until_file)
-                awake.sys.unlink(cfg.watch_file)
+                unlink_own_watch_file(cfg, self_pid)
                 awake.sys.reload_control()
                 return
             }
+
+            let after_ms = awake.sys.monotonic_ms()
+            if after_ms < next_tick_ms {
+                continue
+            }
+            next_tick_ms = after_ms + 2000i64
 
             if awake.state.stop_reason(cfg, true).is_some() {
                 calm = 0i32
@@ -285,9 +332,10 @@ priv fn run_watcher_loop(
                     if end_ts > 0i64 {
                         rem = end_ts - now
                         if rem <= 0i64 {
+                            awake.sys.kqueue_delete_vnode(kq, dir_fd)
                             awake.sys.unlink(cfg.paused_file)
                             awake.sys.unlink(cfg.until_file)
-                            awake.sys.unlink(cfg.watch_file)
+                            unlink_own_watch_file(cfg, self_pid)
                             awake.sys.reload_control()
                             return
                         }
@@ -302,20 +350,22 @@ priv fn run_watcher_loop(
                             awake.sys.reload_control()
                             let after_str = if reason.is_empty() { "" } else { " after $reason" }
                             awake.sys.notify("Resumed${after_str}. Awake again.")
-                            n = 0i64
                             hot = 0i32
                             reason = ""
                             was_closed = awake.sys.lid_closed()
                             break
+                        } else {
+                            let _ = awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive)
                         }
                     }
                 }
             }
         }
+        awake.sys.kqueue_delete_vnode(kq, dir_fd)
 
         if !awake.sys.file_exists_regular(cfg.pid_file) {
             awake.sys.unlink(cfg.until_file)
-            awake.sys.unlink(cfg.watch_file)
+            unlink_own_watch_file(cfg, self_pid)
             return
         }
     }
@@ -326,32 +376,25 @@ priv fn launch_watcher(
     caff_pid: i32,
     can_resume: bool,
     end_ts: i64,
-) -> bool needs { awake.sys.SysMac } {
+) -> LaunchResult needs { awake.sys.SysMac } {
     if end_ts > 0i64 {
         let _ = awake.sys.write_atomic(cfg.until_file, "$end_ts")
     } else {
         awake.sys.unlink(cfg.until_file)
     }
 
-    let child_pid = awake.sys.daemonize()
-    if child_pid < 0i32 {
-        return false
-    }
-    if child_pid == 0i32 {
-        // Inside daemonized child: write our own PID too in case parent exits first, then loop.
-        let self_pid = awake.sys.getpid()
-        let _ = awake.sys.write_atomic(cfg.watch_file, "$self_pid")
-        run_watcher_loop(cfg, caff_pid, can_resume, end_ts)
-        return true
+    let child_pid = awake.sys.spawn_watcher(caff_pid, can_resume, end_ts)
+    if child_pid <= 0i32 {
+        awake.sys.unlink(cfg.until_file)
+        return LaunchResult.Failed
     }
 
-    // Parent process: record watcher PID and notify Control Center.
     let _ = awake.sys.write_atomic(cfg.watch_file, "$child_pid")
     awake.sys.reload_control()
-    false
+    LaunchResult.Started
 }
 
-priv fn start_idle(cfg: awake.state.Config, secs: i64) -> bool needs { awake.sys.SysMac } {
+priv fn start_idle(cfg: awake.state.Config, secs: i64) -> LaunchResult needs { awake.sys.SysMac } {
     let end_ts: i64 = if secs > 0i64 { awake.sys.epoch_secs() + secs } else { 0i64 }
     awake.state.stop_watcher(cfg)
     if awake.state.caffeinate_pid(cfg) is .Some(old_pid) {
@@ -359,8 +402,22 @@ priv fn start_idle(cfg: awake.state.Config, secs: i64) -> bool needs { awake.sys
     }
     awake.sys.unlink(cfg.paused_file)
     let pid = spawn_caffeinate_and_record(cfg, secs, 0i32)
-    if pid <= 0i32 { return false }
-    launch_watcher(cfg, pid, true, end_ts)
+    if pid <= 0i32 { return LaunchResult.Failed }
+    match launch_watcher(cfg, pid, true, end_ts) {
+        .Started => LaunchResult.Started,
+        .Failed => {
+            awake.sys.kill_pid(pid, true)
+            awake.sys.unlink(cfg.pid_file)
+            LaunchResult.Failed
+        },
+    }
+}
+
+priv fn parse_i64_or(raw: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(raw.trim())? } catch {
+        std.Malformed {} => fallback
+        std.Overflow {} => fallback
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
@@ -434,13 +491,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             cmd_on_sleep(cfg)
             return 0u8
         }
+        if arg0 == "--_watch" {
+            if args.len() < 4u64 { return 1u8 }
+            let w_pid_i64 = parse_i64_or(args[1], -1i64)
+            if w_pid_i64 < 0i64 || w_pid_i64 > 2147483647i64 { return 1u8 }
+            let w_can_resume = args[2].trim() == "1"
+            let w_end_ts = parse_i64_or(args[3], 0i64)
+            run_watcher_loop(cfg, w_pid_i64.to_i32(), w_can_resume, w_end_ts)
+            return 0u8
+        }
         if arg0 == "--resume" {
             if !awake.sys.file_exists_regular(cfg.paused_file) { return 0u8 }
             if awake.state.live_pid(cfg.watch_file).is_some() { return 0u8 }
             if awake.state.caffeinate_pid(cfg).is_some() { return 0u8 }
             let end_ts = awake.state.read_until_ts(cfg) ?? 0i64
-            let _ = launch_watcher(cfg, 0i32, true, end_ts)
-            return 0u8
+            return match launch_watcher(cfg, 0i32, true, end_ts) {
+                .Started => 0u8,
+                .Failed => 1u8,
+            }
         }
 
         // If already awake with no timer and no arguments passed, report already awake.
@@ -484,24 +552,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             awake.sys.unlink(cfg.until_file)
 
             awake.sys.install_term_handler()
-            note_on(cfg, dur_label)
             let self_pid = awake.sys.getpid()
             let caff_pid = spawn_caffeinate_and_record(cfg, secs, self_pid)
+            if caff_pid <= 0i32 {
+                awake.sys.reset_term_handler()
+                let _ = awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive)
+                std.sys.Stdio.eprintln("Failed to start caffeinate.")
+                return 1u8
+            }
             let end_ts: i64 = if secs > 0i64 { awake.sys.epoch_secs() + secs } else { 0i64 }
-            if launch_watcher(cfg, caff_pid, false, end_ts) {
-                return 0u8
+            if launch_watcher(cfg, caff_pid, false, end_ts) is .Failed {
+                awake.sys.kill_pid(caff_pid, true)
+                awake.sys.unlink(cfg.pid_file)
+                awake.sys.reset_term_handler()
+                let _ = awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive)
+                std.sys.Stdio.eprintln("Failed to start watcher daemon.")
+                return 1u8
             }
 
+            note_on(cfg, dur_label)
             let ec = awake.sys.run_passthrough_cmd(cmd_args)
             awake.sys.reset_term_handler()
             cmd_stop(cfg, false)
             return ec
         }
 
-        if start_idle(cfg, secs) {
-            return 0u8
+        match start_idle(cfg, secs) {
+            .Started => {
+                note_on(cfg, dur_label)
+                0u8
+            },
+            .Failed => {
+                let _ = awake.state.restore_lid(awake.sys.PmsetPrompt.NonInteractive)
+                std.sys.Stdio.eprintln("Failed to start awake session.")
+                1u8
+            },
         }
-        note_on(cfg, dur_label)
-        0u8
     }
 }

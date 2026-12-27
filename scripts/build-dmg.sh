@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="$(sed -n 's/^AWAKE_VERSION="\([^"]*\)"/\1/p' "$ROOT/awake" | head -1)"
+VERSION="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"/\1/p' "$ROOT/cli/state.blood" | head -1)"
 VERSION="${VERSION:-1.0.2}"
 DIST="$ROOT/dist"
 NOTARY_PROFILE="${AWAKE_NOTARY_PROFILE:-scribiz}"
@@ -33,13 +33,21 @@ cd "$ROOT"
 
 if [ -n "$DEV_ID_CERT" ] && [ -n "$DEV_ID_TEAM" ]; then
   echo "Building production Blood Awake.app v$VERSION signed with Developer ID ($DEV_ID_TEAM)..."
-  AWAKE_SIGN_IDENTITY="$DEV_ID_CERT" AWAKE_TEAM_ID="$DEV_ID_TEAM" "$ROOT/scripts/build-blood.sh"
+  BLOOD_CPU=apple-m1 AWAKE_SIGN_IDENTITY="$DEV_ID_CERT" AWAKE_TEAM_ID="$DEV_ID_TEAM" "$ROOT/scripts/build-blood.sh"
 else
   echo "Building Blood Awake.app v$VERSION (ad-hoc signed)..."
-  "$ROOT/scripts/build-blood.sh"
+  BLOOD_CPU=apple-m1 "$ROOT/scripts/build-blood.sh"
 fi
 
 APP_BUNDLE="$ROOT/build/Awake.app"
+if [ ! -d "$APP_BUNDLE/Contents/PlugIns/AwakeControl.appex" ]; then
+  echo "Error: $APP_BUNDLE is missing Contents/PlugIns/AwakeControl.appex." >&2
+  exit 1
+fi
+if [ ! -f "$APP_BUNDLE/Contents/Resources/Metadata.appintents/extract.actionsdata" ]; then
+  echo "Error: $APP_BUNDLE is missing Contents/Resources/Metadata.appintents." >&2
+  exit 1
+fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 # Notarize and staple Awake.app first if notarytool credentials are unlocked

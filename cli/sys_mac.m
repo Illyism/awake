@@ -7,10 +7,12 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 
 #include <crt_externs.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
+#include <mach-o/dyld.h>
 #include <notify.h>
 #include <pwd.h>
 #include <signal.h>
@@ -21,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -117,7 +120,8 @@ int32_t awake_sys_ensure_cache_dir(const uint8_t *path_bytes, uint64_t path_len)
 
     // Create parent components if needed.
     char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    int tn = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return -1;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
@@ -247,11 +251,25 @@ int32_t awake_sys_is_trusted_exec(
 
     uid_t uid = getuid();
     if (!allow_symlink) {
+        // Verify parent directory (e.g. ~/.config/awake) is a real dir owned by user and not group/world-writable.
+        char dir_buf[PATH_MAX];
+        size_t plen = strlen(path);
+        if (plen >= sizeof(dir_buf)) return 0;
+        memcpy(dir_buf, path, plen + 1);
+        char *slash = strrchr(dir_buf, '/');
+        if (!slash || slash == dir_buf) return 0;
+        *slash = '\0';
+        struct stat dst;
+        if (lstat(dir_buf, &dst) != 0) return 0;
+        if (S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) return 0;
+        if (dst.st_uid != uid) return 0;
+        if ((dst.st_mode & (S_IWGRP | S_IWOTH)) != 0) return 0;
+
         struct stat st;
         if (lstat(path, &st) != 0) return 0;
         if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return 0;
         if (st.st_uid != uid) return 0;
-        if ((st.st_mode & S_IWOTH) != 0) return 0;
+        if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return 0;
         return access(path, X_OK) == 0 ? 1 : 0;
     }
 
@@ -261,7 +279,7 @@ int32_t awake_sys_is_trusted_exec(
     if (stat(resolved, &st) != 0) return 0;
     if (!S_ISREG(st.st_mode)) return 0;
     if (st.st_uid != uid && st.st_uid != 0) return 0;
-    if ((st.st_mode & S_IWOTH) != 0) return 0;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return 0;
     return access(resolved, X_OK) == 0 ? 1 : 0;
 }
 
@@ -327,17 +345,16 @@ int32_t awake_sys_console_locked(void) {
 
 typedef void (*SacLockFn)(void);
 static SacLockFn g_sac_lock_fn = NULL;
-static bool g_sac_lock_loaded = false;
 
 void awake_sys_lock_screen(void) {
     if (awake_sys_console_locked()) return;
-    if (!g_sac_lock_loaded) {
-        g_sac_lock_loaded = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         void *handle = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
         if (handle) {
             g_sac_lock_fn = (SacLockFn)dlsym(handle, "SACLockScreenImmediate");
         }
-    }
+    });
     if (g_sac_lock_fn) {
         g_sac_lock_fn();
     }
@@ -369,6 +386,25 @@ int64_t awake_sys_hid_idle_secs(void) {
     CFRelease(prop);
     if (ns < 0) return -1;
     return ns / 1000000000LL;
+}
+
+static int extract_battery_temp_c(NSDictionary *dict) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return -1;
+    NSNumber *temp = dict[@"Temperature"];
+    if (![temp isKindOfClass:[NSNumber class]] || [temp intValue] <= 0) {
+        NSDictionary *bd = dict[@"BatteryData"];
+        if ([bd isKindOfClass:[NSDictionary class]]) {
+            temp = bd[@"Temperature"];
+            if (![temp isKindOfClass:[NSNumber class]] || [temp intValue] <= 0) {
+                temp = bd[@"VirtualTemperature"];
+            }
+        }
+    }
+    if (![temp isKindOfClass:[NSNumber class]]) return -1;
+    int raw_temp = [temp intValue];
+    if (raw_temp <= 0) return -1;
+    int tc = (raw_temp > 10000) ? ((raw_temp - 27315) / 100) : (raw_temp / 100);
+    return (tc >= 0 && tc < 150) ? tc : -1;
 }
 
 // out_vals[0] = percent (-1 if absent)
@@ -423,12 +459,24 @@ int32_t awake_sys_battery_telemetry(int32_t *out_vals, uint64_t out_cap) {
             out_vals[0] = pct;
         }
 
-        NSNumber *temp = dict[@"Temperature"];
-        if ([temp isKindOfClass:[NSNumber class]]) {
-            int raw_temp = [temp intValue];
-            if (raw_temp > 0) {
-                out_vals[3] = raw_temp / 100;
+        int tc = extract_battery_temp_c(dict);
+        if (tc < 0) {
+            io_service_t pack = IOServiceGetMatchingService(
+                kIOMainPortDefault,
+                IOServiceMatching("AppleSmartBatteryPack")
+            );
+            if (pack != IO_OBJECT_NULL) {
+                CFMutableDictionaryRef pack_props = NULL;
+                kern_return_t pkr = IORegistryEntryCreateCFProperties(pack, &pack_props, kCFAllocatorDefault, 0);
+                IOObjectRelease(pack);
+                if (pkr == KERN_SUCCESS && pack_props) {
+                    NSDictionary *pack_dict = (__bridge_transfer NSDictionary *)pack_props;
+                    tc = extract_battery_temp_c(pack_dict);
+                }
             }
+        }
+        if (tc >= 0) {
+            out_vals[3] = tc;
         }
     }
     return 0;
@@ -494,6 +542,16 @@ int64_t awake_sys_epoch_secs(void) {
     return (int64_t)time(NULL);
 }
 
+int64_t awake_sys_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+void awake_sys_reap_children(void) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+}
+
 uint64_t awake_sys_format_stamp_now(uint8_t *out_buf, uint64_t out_cap) {
     if (!out_buf || out_cap == 0) return 0;
     time_t now = time(NULL);
@@ -509,8 +567,15 @@ uint64_t awake_sys_format_stamp_now(uint8_t *out_buf, uint64_t out_cap) {
 
 int32_t awake_sys_pid_alive(int32_t pid) {
     if (pid <= 1) return 0;
-    if (kill((pid_t)pid, 0) == 0 || errno == EPERM) return 1;
-    return 0;
+    if (kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
+    struct kinfo_proc info;
+    memset(&info, 0, sizeof(info));
+    size_t size = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    if (sysctl(mib, 4, &info, &size, NULL, 0) == 0 && size > 0) {
+        if (info.kp_proc.p_stat == SZOMB) return 0;
+    }
+    return 1;
 }
 
 int32_t awake_sys_is_caffeinate_pid(int32_t pid) {
@@ -520,6 +585,9 @@ int32_t awake_sys_is_caffeinate_pid(int32_t pid) {
     size_t size = sizeof(info);
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
     if (sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size == 0) {
+        return 0;
+    }
+    if (info.kp_proc.p_stat == SZOMB) {
         return 0;
     }
     return strcmp(info.kp_proc.p_comm, "caffeinate") == 0 ? 1 : 0;
@@ -643,7 +711,7 @@ int32_t awake_sys_spawn_caffeinate(int64_t secs, int32_t watch_pid) {
 
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
 
     pid_t pid = 0;
     int rc = posix_spawn(&pid, "/usr/bin/caffeinate", &actions, &attr, argv, environ);
@@ -663,7 +731,7 @@ void awake_sys_spawn_caffeinate_pulse(void) {
 
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
 
     pid_t pid = 0;
     (void)posix_spawn(&pid, "/usr/bin/caffeinate", &actions, &attr, argv, environ);
@@ -671,24 +739,40 @@ void awake_sys_spawn_caffeinate_pulse(void) {
     posix_spawn_file_actions_destroy(&actions);
 }
 
-int32_t awake_sys_daemonize(void) {
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid > 0) {
-        return (int32_t)pid;
+int32_t awake_sys_spawn_watcher(int32_t caff_pid, int32_t can_resume, int64_t end_ts) {
+    char exe_buf[PATH_MAX];
+    uint32_t exe_sz = (uint32_t)sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &exe_sz) != 0) {
+        return -1;
     }
-    (void)setsid();
-    int devnull = open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-        (void)dup2(devnull, STDIN_FILENO);
-        (void)dup2(devnull, STDOUT_FILENO);
-        (void)dup2(devnull, STDERR_FILENO);
-        if (devnull > 2) close(devnull);
-    }
-    for (int fd = 3; fd < 64; fd++) {
-        close(fd);
-    }
-    return 0;
+    char resolved[PATH_MAX];
+    const char *exec_path = realpath(exe_buf, resolved) ? resolved : exe_buf;
+
+    char pid_buf[32];
+    char res_buf[8];
+    char end_buf[32];
+    snprintf(pid_buf, sizeof(pid_buf), "%d", (int)caff_pid);
+    snprintf(res_buf, sizeof(res_buf), "%d", can_resume ? 1 : 0);
+    snprintf(end_buf, sizeof(end_buf), "%lld", (long long)end_ts);
+
+    char *argv[] = { (char *)exec_path, "--_watch", pid_buf, res_buf, end_buf, NULL };
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exec_path, &actions, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) return -1;
+    return (int32_t)pid;
 }
 
 int32_t awake_sys_kqueue_open(void) {
@@ -708,6 +792,20 @@ int32_t awake_sys_open_evtonly(const uint8_t *path_bytes, uint64_t path_len) {
 
 void awake_sys_close_fd(int32_t fd) {
     if (fd >= 0) close(fd);
+}
+
+void awake_sys_kqueue_delete_proc(int32_t kq, int32_t pid) {
+    if (kq < 0 || pid <= 1) return;
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_DELETE, 0, 0, NULL);
+    (void)kevent(kq, &ev, 1, NULL, 0, NULL);
+}
+
+void awake_sys_kqueue_delete_vnode(int32_t kq, int32_t dir_fd) {
+    if (kq < 0 || dir_fd < 0) return;
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)dir_fd, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
+    (void)kevent(kq, &ev, 1, NULL, 0, NULL);
 }
 
 // Returns bitmask: 1 = watch_pid exited, 2 = vnode changed, 4 = signal/EINTR, 0 = timeout
@@ -785,11 +883,10 @@ void awake_sys_notify(const uint8_t *msg_bytes, uint64_t msg_len) {
 
 void awake_sys_reload_controls_inproc(void) {
     @autoreleasepool {
-        static bool loaded = false;
-        if (!loaded) {
-            loaded = true;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
             (void)dlopen("/System/Library/PrivateFrameworks/ChronoServices.framework/ChronoServices", RTLD_LAZY);
-        }
+        });
         Class cls = NSClassFromString(@"CHSControlService");
         if (!cls) return;
         SEL shared_sel = sel_registerName("sharedInstance");
@@ -816,13 +913,15 @@ void awake_sys_reload_control(void) {
     home[hlen] = '\0';
 
     char user_app[PATH_MAX];
-    snprintf(user_app, sizeof(user_app), "%s/Applications/Awake.app/Contents/MacOS/Awake", home);
+    int un = snprintf(user_app, sizeof(user_app), "%s/Applications/Awake.app/Contents/MacOS/Awake", home);
+    bool has_user_app = (un > 0 && (size_t)un < sizeof(user_app));
 
     const char *candidates[2] = {
         "/Applications/Awake.app/Contents/MacOS/Awake",
-        user_app
+        has_user_app ? user_app : NULL
     };
     for (int i = 0; i < 2; i++) {
+        if (!candidates[i]) continue;
         struct stat st;
         if (lstat(candidates[i], &st) == 0 && !S_ISLNK(st.st_mode) && S_ISREG(st.st_mode) && access(candidates[i], X_OK) == 0) {
             char *argv[] = { (char *)candidates[i], "--reload", NULL };
@@ -831,8 +930,12 @@ void awake_sys_reload_control(void) {
             posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
             posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
             posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+            posix_spawnattr_t attr;
+            posix_spawnattr_init(&attr);
+            posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
             pid_t pid = 0;
-            (void)posix_spawn(&pid, candidates[i], &actions, NULL, argv, environ);
+            (void)posix_spawn(&pid, candidates[i], &actions, &attr, argv, environ);
+            posix_spawnattr_destroy(&attr);
             posix_spawn_file_actions_destroy(&actions);
             return;
         }
@@ -843,7 +946,8 @@ int32_t awake_sys_install_sudo_rule(void) {
     const char *tmpdir = getenv("TMPDIR");
     if (!tmpdir || tmpdir[0] != '/') tmpdir = "/tmp";
     char tmpl[PATH_MAX];
-    snprintf(tmpl, sizeof(tmpl), "%s/awake-sudoers.XXXXXX", tmpdir);
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s/awake-sudoers.XXXXXX", tmpdir);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmpl)) return -1;
     int fd = mkstemp(tmpl);
     if (fd < 0) return -1;
 
@@ -903,8 +1007,25 @@ int32_t awake_sys_run_passthrough_cmd(const uint8_t *packed_argv, uint64_t packe
     }
     argv[idx] = NULL;
 
+    sigset_t block_mask, old_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGTERM);
+    sigaddset(&block_mask, SIGINT);
+    sigprocmask(SIG_BLOCK, &block_mask, &old_mask);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    posix_spawnattr_setsigmask(&attr, &old_mask);
+
     pid_t pid = 0;
-    int rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    int rc = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    if (rc == 0) {
+        g_fg_child_pid = pid;
+    }
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
     free(argv);
     free(copy);
     if (rc != 0) {
@@ -913,7 +1034,6 @@ int32_t awake_sys_run_passthrough_cmd(const uint8_t *packed_argv, uint64_t packe
         return 127;
     }
 
-    g_fg_child_pid = pid;
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno == EINTR) continue;

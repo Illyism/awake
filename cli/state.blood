@@ -161,9 +161,13 @@ pub fn stop_watcher(cfg: Config) needs { awake.sys.SysMac } {
 }
 
 pub fn enable_lid(prompt: awake.sys.PmsetPrompt) -> bool needs { awake.sys.SysMac } {
+    if !awake.sys.sleep_disabled() {
+        if !awake.sys.pmset_disablesleep(true, prompt) {
+            return false
+        }
+    }
     awake.sys.set_clamshell_disabled(true)
-    if awake.sys.sleep_disabled() { return true }
-    awake.sys.pmset_disablesleep(true, prompt)
+    true
 }
 
 pub fn restore_lid(prompt: awake.sys.PmsetPrompt) -> bool needs { awake.sys.SysMac } {

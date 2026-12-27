@@ -19,19 +19,39 @@ fi
 APP_DEST="${AWAKE_APP_DIR:-$DEFAULT_APP_DIR}/Awake.app"
 BIN_DIR="${AWAKE_BIN_DIR:-$HOME/.local/bin}"
 
-# Detect optional Apple Development signing team in Keychain for Control Center widget
+# Detect optional Apple Development signing identity/team in Keychain for Control Center widget
 TEAM="${DEVELOPMENT_TEAM:-}"
-CERT_CN=""
-if [ -z "$TEAM" ]; then
-  CERT_CN="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' \
-    | head -1 || true)"
-  if [ -n "$CERT_CN" ]; then
-    TEAM="$(security find-certificate -c "$CERT_CN" -p 2>/dev/null \
-      | openssl x509 -noout -subject 2>/dev/null \
-      | sed -n 's/.*OU=\([A-Z0-9]\{10\}\).*/\1/p' \
+CERT_CN="${AWAKE_SIGN_IDENTITY:-}"
+if [ -z "$CERT_CN" ]; then
+  if [ -n "$TEAM" ]; then
+    CERT_CN="$(security find-identity -v -p codesigning 2>/dev/null \
+      | sed -n "s/.*\"\(Apple Development:[^\"()]*($TEAM)\)\".*/\1/p" \
+      | head -1 || true)"
+    if [ -z "$CERT_CN" ]; then
+      while IFS= read -r cand; do
+        [ -n "$cand" ] || continue
+        cand_ou="$(security find-certificate -c "$cand" -p 2>/dev/null \
+          | openssl x509 -noout -subject 2>/dev/null \
+          | sed -n 's/.*OU=\([A-Z0-9]\{10\}\).*/\1/p' \
+          | head -1 || true)"
+        if [ "$cand_ou" = "$TEAM" ]; then
+          CERT_CN="$cand"
+          break
+        fi
+      done < <(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p')
+    fi
+  else
+    CERT_CN="$(security find-identity -v -p codesigning 2>/dev/null \
+      | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' \
       | head -1 || true)"
   fi
+fi
+if [ -n "$CERT_CN" ] && [ -z "$TEAM" ]; then
+  TEAM="$(security find-certificate -c "$CERT_CN" -p 2>/dev/null \
+    | openssl x509 -noout -subject 2>/dev/null \
+    | sed -n 's/.*OU=\([A-Z0-9]\{10\}\).*/\1/p' \
+    | head -1 || true)"
 fi
 
 if [ -n "$TEAM" ] && [ -n "$CERT_CN" ]; then

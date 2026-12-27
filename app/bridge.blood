@@ -1,4 +1,4 @@
-/// Blood FFI declarations for `Awake.app` macOS menu bar, self-pipe wakeup, and AppKit helpers.
+/// Blood FFI declarations for `Awake.app` macOS menu bar, serial GCD worker, self-pipe wakeup, and AppKit helpers.
 namespace awake_app.bridge
 
 pub const CMD_NONE: i32 = 0i32
@@ -18,21 +18,51 @@ pub const CMD_TOGGLE_LOGIN: i32 = 13i32
 pub const CMD_HIDE_MENUBAR: i32 = 14i32
 pub const CMD_QUIT: i32 = 15i32
 pub const CMD_MAYBE_WELCOME: i32 = 16i32
+pub const CMD_REFRESH_HIDDEN: i32 = 17i32
 
-/// Thread-safe wakeup pipe, CLI execution, Touch ID sudo installer, and status queries.
+pub const JOB_CHECK: i32 = 1i32
+pub const JOB_SET_AWAKE_ON: i32 = 2i32
+pub const JOB_SET_AWAKE_OFF: i32 = 3i32
+pub const JOB_SETUP_SUDO: i32 = 4i32
+pub const JOB_INSTALL_CLI: i32 = 5i32
+pub const JOB_TOGGLE_LOGIN: i32 = 6i32
+pub const JOB_RUN_SLEEP_HOOK: i32 = 7i32
+pub const JOB_RESUME_WATCHER: i32 = 8i32
+
+pub const OP_DONE_NONE: i32 = 0i32
+pub const OP_DONE_SUDO: i32 = 1i32
+pub const OP_DONE_SET_AWAKE: i32 = 2i32
+
+pub const LAUNCH_LOCK: i32 = 1i32
+pub const LAUNCH_RELOAD: i32 = 2i32
+pub const LAUNCH_VERSION: i32 = 4i32
+pub const LAUNCH_HELP: i32 = 8i32
+pub const LAUNCH_WELCOME: i32 = 16i32
+
+/// Thread-safe wakeup pipe, serial GCD worker dispatch, snapshot polling, and Control Center reload.
 pub shareable extern service MacWorkerBridge {
+    fn launch_flags() -> i32 = "awake_mac_launch_flags"
+    fn write_line(is_err: i32, msg: [u8]) = "awake_mac_write_line"
     fn wake_pipe_open(mut out_fds: [i32]) -> i32 = "awake_mac_wake_pipe_open"
-    fn wake_signal(wfd: i32) = "awake_mac_wake_signal"
     fn wake_drain(rfd: i32) = "awake_mac_wake_drain"
     fn wake_pipe_close(rfd: i32, wfd: i32) = "awake_mac_wake_pipe_close"
     fn reload_controls(pump_ms: i32) = "awake_mac_reload_controls"
-    fn is_launch_at_login() -> i32 = "awake_mac_is_launch_at_login"
-    fn toggle_launch_at_login() -> i32 = "awake_mac_toggle_launch_at_login"
-    fn is_sudo_installed() -> i32 = "awake_mac_is_sudo_installed"
-    fn is_cli_installed() -> i32 = "awake_mac_is_cli_installed"
-    fn run_cli(arg: [u8]) -> i32 = "awake_mac_run_cli"
-    fn install_sudo_interactive() -> i32 = "awake_mac_install_sudo_interactive"
-    fn install_cli_symlinks() -> i32 = "awake_mac_install_cli_symlinks"
+    fn intent_set_awake_sync(on: i32) -> i32 = "awake_mac_intent_set_awake_sync"
+    fn dispatch_job(kind: i32, arg: [u8]) = "awake_mac_dispatch_job"
+    fn poll_snap(
+        mut flags_out: [i32],
+        mut rem_out: [u8],
+        mut paused_out: [u8],
+        mut last_out: [u8],
+        mut lens_out: [u64],
+    ) -> i32 = "awake_mac_poll_snap"
+    fn read_snapshot(
+        mut flags_out: [i32],
+        mut rem_out: [u8],
+        mut paused_out: [u8],
+        mut last_out: [u8],
+        mut lens_out: [u64],
+    ) = "awake_mac_read_snapshot"
 }
 
 /// Main-thread-only AppKit status item, NSMenu, and window focus helpers.
@@ -42,9 +72,66 @@ pub extern service MacUiBridge {
     fn shutdown() = "awake_mac_shutdown"
     fn poll_cmd() -> i32 = "awake_mac_poll_cmd"
     fn sync_ui(flags: [i32], rem: [u8], paused: [u8], last_stop: [u8]) = "awake_mac_sync_ui"
-    fn enforce_accessory_and_front(bring_front: i32) = "awake_mac_enforce_accessory_and_front"
+    fn enforce_accessory_and_front(mode: i32) = "awake_mac_enforce_accessory_and_front"
     fn is_status_item_hidden() -> i32 = "awake_mac_is_status_item_hidden"
     fn restore_status_item() = "awake_mac_restore_status_item"
+}
+
+pub struct SnapPayload {
+    pub is_on: bool
+    pub is_stale: bool
+    pub paused_orphan: bool
+    pub lid_closed: bool
+    pub has_battery: bool
+    pub on_ac: bool
+    pub batt_pct: i32
+    pub temp_c: i32
+    pub sudo_ready: bool
+    pub cli_ready: bool
+    pub launch_at_login: bool
+    pub op_done: i32
+    pub intent_busy: bool
+    pub rem_text: str
+    pub paused_reason: str
+    pub last_stop: str
+}
+
+priv fn slice_to_str(buf: [u8], n: u64) -> str {
+    let clamped = if n > buf.len() { buf.len() } else { n }
+    if clamped == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(clamped)
+    for i in 0u64..clamped { out.push_byte(buf[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn decode_snap(
+    flags: Vec<i32>,
+    rem_buf: Vec<u8>,
+    paused_buf: Vec<u8>,
+    last_buf: Vec<u8>,
+    lens: Vec<u64>,
+) -> SnapPayload {
+    let rem_raw: [u8] = rem_buf
+    let paused_raw: [u8] = paused_buf
+    let last_raw: [u8] = last_buf
+    SnapPayload {
+        is_on: flags[0] != 0i32,
+        is_stale: flags[1] != 0i32,
+        paused_orphan: flags[2] != 0i32,
+        lid_closed: flags[3] != 0i32,
+        has_battery: flags[4] != 0i32,
+        on_ac: flags[5] != 0i32,
+        batt_pct: flags[6],
+        temp_c: flags[7],
+        sudo_ready: flags[8] != 0i32,
+        cli_ready: flags[9] != 0i32,
+        launch_at_login: flags[10] != 0i32,
+        op_done: flags[11],
+        intent_busy: flags[12] != 0i32,
+        rem_text: slice_to_str(rem_raw, lens[0]),
+        paused_reason: slice_to_str(paused_raw, lens[1]),
+        last_stop: slice_to_str(last_raw, lens[2]),
+    }
 }
 
 pub fn open_wake_pipe() -> (i32, i32) needs { MacWorkerBridge } {
@@ -56,10 +143,6 @@ pub fn open_wake_pipe() -> (i32, i32) needs { MacWorkerBridge } {
     }
 }
 
-pub fn signal_wake(wfd: i32) needs { MacWorkerBridge } {
-    MacWorkerBridge.wake_signal(wfd)
-}
-
 pub fn drain_wake(rfd: i32) needs { MacWorkerBridge } {
     MacWorkerBridge.wake_drain(rfd)
 }
@@ -68,9 +151,31 @@ pub fn close_wake_pipe(rfd: i32, wfd: i32) needs { MacWorkerBridge } {
     MacWorkerBridge.wake_pipe_close(rfd, wfd)
 }
 
-pub fn run_cli(arg: str) -> i32 needs { MacWorkerBridge } {
+pub fn dispatch_job(kind: i32, arg: str) needs { MacWorkerBridge } {
     let raw: [u8] = arg
-    MacWorkerBridge.run_cli(raw)
+    MacWorkerBridge.dispatch_job(kind, raw)
+}
+
+pub fn read_snapshot_sync() -> SnapPayload needs { MacWorkerBridge } {
+    let flags = Vec.filled<i32>(14u64, 0i32)
+    let rem_buf = Vec.filled<u8>(64u64, 0u8)
+    let paused_buf = Vec.filled<u8>(256u64, 0u8)
+    let last_buf = Vec.filled<u8>(256u64, 0u8)
+    let lens = Vec.filled<u64>(3u64, 0u64)
+    MacWorkerBridge.read_snapshot(mut flags, mut rem_buf, mut paused_buf, mut last_buf, mut lens)
+    decode_snap(flags, rem_buf, paused_buf, last_buf, lens)
+}
+
+pub fn poll_snapshot() -> Option<SnapPayload> needs { MacWorkerBridge } {
+    let flags = Vec.filled<i32>(14u64, 0i32)
+    let rem_buf = Vec.filled<u8>(64u64, 0u8)
+    let paused_buf = Vec.filled<u8>(256u64, 0u8)
+    let last_buf = Vec.filled<u8>(256u64, 0u8)
+    let lens = Vec.filled<u64>(3u64, 0u64)
+    if MacWorkerBridge.poll_snap(mut flags, mut rem_buf, mut paused_buf, mut last_buf, mut lens) == 0i32 {
+        return .None
+    }
+    .Some(decode_snap(flags, rem_buf, paused_buf, last_buf, lens))
 }
 
 pub fn init_app(cache_dir: str, force_welcome: bool) needs { MacUiBridge } {

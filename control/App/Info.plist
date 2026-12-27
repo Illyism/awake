@@ -24,17 +24,6 @@
 	<string>1.0.2</string>
 	<key>CFBundleVersion</key>
 	<string>3</string>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>com.illyism.awake.url</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>awake</string>
-			</array>
-		</dict>
-	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSUIElement</key>

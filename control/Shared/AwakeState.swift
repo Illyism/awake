@@ -55,7 +55,7 @@ enum AwakeState {
         guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0 else {
             return kill(pid, 0) == 0 || errno == EPERM
         }
-        guard size > 0 else { return false }
+        guard size > 0, info.kp_proc.p_stat != SZOMB else { return false }
         let name = withUnsafeBytes(of: info.kp_proc.p_comm) {
             String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
         }

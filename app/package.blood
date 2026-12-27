@@ -9,6 +9,8 @@ Package {
     ffi: Ffi {
         symbols: [
             "awake_mac_*",
+            "awake_app_entry",
+            "awake_app_intent_set",
         ]
         macos: Link {
             c_sources: ["mac_bridge.m"]

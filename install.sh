@@ -127,26 +127,6 @@ if [ "$LOCAL_CHECKOUT" = 1 ] && [ -x "$SRC_DIR/scripts/build-blood.sh" ] && comm
   fi
 fi
 
-# Install CLI binary (native Blood binary if built, else fallback script)
-if [ -n "$BUILT_CLI" ] && [ -x "$BUILT_CLI" ]; then
-  safe_dir "$SHARE_DIR"
-  install -m 0755 "$BUILT_CLI" "$SHARE_DIR/awake"
-  xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
-  ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
-elif [ -f "$SRC_DIR/awake" ]; then
-  if [ "$LOCAL_CHECKOUT" = 1 ]; then
-    chmod +x "$SRC_DIR/awake"
-    xattr -d com.apple.quarantine "$SRC_DIR/awake" 2>/dev/null || true
-    ln -sf "$SRC_DIR/awake" "$INSTALL_BIN_DIR/awake"
-  else
-    safe_dir "$SHARE_DIR"
-    install -m 0755 "$SRC_DIR/awake" "$SHARE_DIR/awake"
-    xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
-    ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
-  fi
-fi
-ln -sf awake "$INSTALL_BIN_DIR/asleep"
-
 # Download prebuilt Awake.app release bundle if not built locally
 if { [ -z "$BUILT_APP" ] || [ ! -d "$BUILT_APP" ]; } && [ "$(uname -m)" = "arm64" ]; then
   printf 'Downloading prebuilt Awake.app release bundle...\n'
@@ -170,6 +150,30 @@ if [ -n "$BUILT_APP" ] && [ -d "$BUILT_APP" ]; then
   open -g "$APP_BUNDLE" || true
   "$APP_BUNDLE/Contents/MacOS/Awake" --reload 2>/dev/null || true
 fi
+
+# Install CLI binary (locally built native Blood binary, bundled Awake.app binary, or legacy script fallback)
+if [ -n "$BUILT_CLI" ] && [ -x "$BUILT_CLI" ]; then
+  safe_dir "$SHARE_DIR"
+  install -m 0755 "$BUILT_CLI" "$SHARE_DIR/awake"
+  xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
+  ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
+elif [ -x "$APP_BUNDLE/Contents/Resources/awake" ]; then
+  ln -sf "$APP_BUNDLE/Contents/Resources/awake" "$INSTALL_BIN_DIR/awake"
+elif [ -f "$SRC_DIR/awake" ]; then
+  if [ "$LOCAL_CHECKOUT" = 1 ]; then
+    chmod +x "$SRC_DIR/awake"
+    xattr -d com.apple.quarantine "$SRC_DIR/awake" 2>/dev/null || true
+    ln -sf "$SRC_DIR/awake" "$INSTALL_BIN_DIR/awake"
+  else
+    safe_dir "$SHARE_DIR"
+    install -m 0755 "$SRC_DIR/awake" "$SHARE_DIR/awake"
+    xattr -d com.apple.quarantine "$SHARE_DIR/awake" 2>/dev/null || true
+    ln -sf "$SHARE_DIR/awake" "$INSTALL_BIN_DIR/awake"
+  fi
+else
+  fail "Could not locate an awake executable to install."
+fi
+ln -sf awake "$INSTALL_BIN_DIR/asleep"
 
 # Install /etc/sudoers.d/awake if not already configured
 if [ ! -f "$SUDOERS_PATH" ]; then

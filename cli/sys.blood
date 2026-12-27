@@ -24,6 +24,8 @@ pub shareable extern service SysMac {
 
     fn getpid() -> i32 = "awake_sys_getpid"
     fn epoch_secs() -> i64 = "awake_sys_epoch_secs"
+    fn monotonic_ms() -> i64 = "awake_sys_monotonic_ms"
+    fn reap_children() = "awake_sys_reap_children"
     fn format_stamp_now(mut out_buf: [u8]) -> u64 = "awake_sys_format_stamp_now"
     fn pid_alive(pid: i32) -> i32 = "awake_sys_pid_alive"
     fn is_caffeinate_pid(pid: i32) -> i32 = "awake_sys_is_caffeinate_pid"
@@ -33,7 +35,7 @@ pub shareable extern service SysMac {
     fn pmset_batt_text(mut out_buf: [u8]) -> u64 = "awake_sys_pmset_batt_text"
     fn spawn_caffeinate(secs: i64, watch_pid: i32) -> i32 = "awake_sys_spawn_caffeinate"
     fn spawn_caffeinate_pulse() = "awake_sys_spawn_caffeinate_pulse"
-    fn daemonize() -> i32 = "awake_sys_daemonize"
+    fn spawn_watcher(caff_pid: i32, can_resume: i32, end_ts: i64) -> i32 = "awake_sys_spawn_watcher"
 
     fn install_term_handler() = "awake_sys_install_term_handler"
     fn reset_term_handler() = "awake_sys_reset_term_handler"
@@ -42,6 +44,8 @@ pub shareable extern service SysMac {
     fn kqueue_open() -> i32 = "awake_sys_kqueue_open"
     fn open_evtonly(path: [u8]) -> i32 = "awake_sys_open_evtonly"
     fn close_fd(fd: i32) = "awake_sys_close_fd"
+    fn kqueue_delete_proc(kq: i32, pid: i32) = "awake_sys_kqueue_delete_proc"
+    fn kqueue_delete_vnode(kq: i32, dir_fd: i32) = "awake_sys_kqueue_delete_vnode"
     fn kqueue_wait(kq: i32, watch_pid: i32, dir_fd: i32, timeout_ms: i32) -> i32 = "awake_sys_kqueue_wait"
 
     fn run_hook(hook_path: [u8], mode: [u8]) -> i32 = "awake_sys_run_hook"
@@ -168,6 +172,14 @@ pub fn epoch_secs() -> i64 needs { SysMac } {
     SysMac.epoch_secs()
 }
 
+pub fn monotonic_ms() -> i64 needs { SysMac } {
+    SysMac.monotonic_ms()
+}
+
+pub fn reap_children() needs { SysMac } {
+    SysMac.reap_children()
+}
+
 pub fn format_stamp_now() -> str needs { SysMac } {
     let buf = Vec.filled<u8>(64u64, 0u8)
     let n = SysMac.format_stamp_now(mut buf)
@@ -219,8 +231,8 @@ pub fn spawn_caffeinate_pulse() needs { SysMac } {
     SysMac.spawn_caffeinate_pulse()
 }
 
-pub fn daemonize() -> i32 needs { SysMac } {
-    SysMac.daemonize()
+pub fn spawn_watcher(caff_pid: i32, can_resume: bool, end_ts: i64) -> i32 needs { SysMac } {
+    SysMac.spawn_watcher(caff_pid, if can_resume { 1i32 } else { 0i32 }, end_ts)
 }
 
 pub fn install_term_handler() needs { SysMac } {
@@ -246,6 +258,14 @@ pub fn open_evtonly(path: str) -> i32 needs { SysMac } {
 
 pub fn close_fd(fd: i32) needs { SysMac } {
     SysMac.close_fd(fd)
+}
+
+pub fn kqueue_delete_proc(kq: i32, pid: i32) needs { SysMac } {
+    SysMac.kqueue_delete_proc(kq, pid)
+}
+
+pub fn kqueue_delete_vnode(kq: i32, dir_fd: i32) needs { SysMac } {
+    SysMac.kqueue_delete_vnode(kq, dir_fd)
 }
 
 pub fn kqueue_wait(kq: i32, watch_pid: i32, dir_fd: i32, timeout_ms: i32) -> i32 needs { SysMac } {

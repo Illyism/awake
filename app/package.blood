@@ -14,7 +14,7 @@ Package {
         ]
         macos: Link {
             c_sources: ["mac_bridge.m"]
-            c_flags: ["-std=gnu11", "-fobjc-arc", "-O2", "-w"]
+            c_flags: ["-std=gnu11", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "ServiceManagement"]
         }
     }

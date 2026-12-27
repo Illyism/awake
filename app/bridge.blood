@@ -29,7 +29,6 @@ pub const JOB_TOGGLE_LOGIN: i32 = 6i32
 pub const JOB_RUN_SLEEP_HOOK: i32 = 7i32
 pub const JOB_RESUME_WATCHER: i32 = 8i32
 
-pub const OP_DONE_NONE: i32 = 0i32
 pub const OP_DONE_SUDO: i32 = 1i32
 pub const OP_DONE_SET_AWAKE: i32 = 2i32
 

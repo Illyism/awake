@@ -9,8 +9,6 @@ pub shareable extern service SysMac {
     fn read_file_safe(path: [u8], mut out_buf: [u8]) -> i64 = "awake_sys_read_file_safe"
     fn unlink(path: [u8]) -> i32 = "awake_sys_unlink"
     fn file_exists_regular(path: [u8]) -> i32 = "awake_sys_file_exists_regular"
-    fn path_exists(path: [u8]) -> i32 = "awake_sys_path_exists"
-    fn is_trusted_exec(path: [u8], allow_symlink: i32) -> i32 = "awake_sys_is_trusted_exec"
 
     fn lid_closed() -> i32 = "awake_sys_lid_closed"
     fn sleep_disabled() -> i32 = "awake_sys_sleep_disabled"
@@ -64,9 +62,11 @@ pub struct BatteryTelemetry {
     pub has_battery: bool
 }
 
-priv fn bytes_slice_to_str(s: [u8]) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() { b.push_byte(s[i]) }
+priv fn bytes_prefix_to_str(s: [u8], n: u64) -> str {
+    let clamped = if n > s.len() { s.len() } else { n }
+    if clamped == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(clamped)
+    for i in 0u64..clamped { b.push_byte(s[i]) }
     std.bytes.Bytes.into_str_lossy(move b)
 }
 
@@ -75,7 +75,7 @@ pub fn argv0_basename() -> str needs { SysMac } {
     let n = SysMac.argv0_basename(mut buf)
     if n == 0u64 { return "awake" }
     let raw: [u8] = buf
-    bytes_slice_to_str(raw[0..n])
+    bytes_prefix_to_str(raw, n)
 }
 
 pub fn home_dir() -> str needs { SysMac } {
@@ -83,7 +83,7 @@ pub fn home_dir() -> str needs { SysMac } {
     let n = SysMac.home_dir(mut buf)
     if n == 0u64 { return "" }
     let raw: [u8] = buf
-    bytes_slice_to_str(raw[0..n])
+    bytes_prefix_to_str(raw, n)
 }
 
 pub fn ensure_cache_dir(path: str) -> i32 needs { SysMac } {
@@ -106,7 +106,7 @@ pub fn read_trimmed(path: str) -> Option<str> needs { SysMac } {
     let n = SysMac.read_file_safe(p, mut buf)
     if n < 0i64 { return .None }
     let raw: [u8] = buf
-    .Some(bytes_slice_to_str(raw[0..n.to_u64()]).trim())
+    .Some(bytes_prefix_to_str(raw, n.to_u64()).trim())
 }
 
 pub fn unlink(path: str) needs { SysMac } {
@@ -185,7 +185,7 @@ pub fn format_stamp_now() -> str needs { SysMac } {
     let n = SysMac.format_stamp_now(mut buf)
     if n == 0u64 { return "" }
     let raw: [u8] = buf
-    bytes_slice_to_str(raw[0..n])
+    bytes_prefix_to_str(raw, n)
 }
 
 pub fn pid_alive(pid: i32) -> bool needs { SysMac } {
@@ -220,7 +220,7 @@ pub fn pmset_batt_text() -> str needs { SysMac } {
     let n = SysMac.pmset_batt_text(mut buf)
     if n == 0u64 { return "" }
     let raw: [u8] = buf
-    bytes_slice_to_str(raw[0..n])
+    bytes_prefix_to_str(raw, n)
 }
 
 pub fn spawn_caffeinate(secs: i64, watch_pid: i32) -> i32 needs { SysMac } {

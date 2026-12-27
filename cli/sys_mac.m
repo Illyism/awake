@@ -40,7 +40,6 @@ static volatile sig_atomic_t g_term_requested = 0;
 static volatile pid_t g_fg_child_pid = 0;
 
 static void awake_handle_term(int sig) {
-    (void)sig;
     g_term_requested = 1;
     pid_t child = g_fg_child_pid;
     if (child > 1) {
@@ -233,12 +232,6 @@ int32_t awake_sys_file_exists_regular(const uint8_t *path_bytes, uint64_t path_l
     struct stat st;
     if (lstat(path, &st) != 0) return 0;
     return (S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) ? 1 : 0;
-}
-
-int32_t awake_sys_path_exists(const uint8_t *path_bytes, uint64_t path_len) {
-    char path[PATH_MAX];
-    if (!copy_to_cstr(path_bytes, path_len, path, sizeof(path))) return 0;
-    return access(path, F_OK) == 0 ? 1 : 0;
 }
 
 int32_t awake_sys_is_trusted_exec(
@@ -810,6 +803,9 @@ void awake_sys_kqueue_delete_vnode(int32_t kq, int32_t dir_fd) {
 
 // Returns bitmask: 1 = watch_pid exited, 2 = vnode changed, 4 = signal/EINTR, 0 = timeout
 int32_t awake_sys_kqueue_wait(int32_t kq, int32_t watch_pid, int32_t dir_fd, int32_t timeout_ms) {
+    if (g_term_requested) {
+        return 4;
+    }
     if (kq < 0) {
         if (timeout_ms > 0) usleep((useconds_t)timeout_ms * 1000U);
         return g_term_requested ? 4 : 0;

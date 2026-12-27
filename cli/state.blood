@@ -3,6 +3,7 @@
 namespace awake.state
 
 pub const VERSION: str = "1.0.2"
+priv const MAX_DURATION_SECS: i64 = 31_536_000i64
 
 pub struct Config {
     pub home: str
@@ -21,27 +22,35 @@ pub struct Config {
     pub lock_idle_secs: i64
 }
 
-priv fn env_i32(name: str, fallback: i32) -> i32 needs { std.sys.Env } {
+priv fn env_i32(name: str, fallback: i32, min_val: i64, max_val: i64) -> i32 needs { std.sys.Env } {
     if std.sys.Env.var(name) is .Some(raw) {
         let trimmed = raw.trim()
         if !trimmed.is_empty() {
-            return try { std.num.parse_i64(trimmed)?.to_i32() } catch {
-                std.Malformed {} => fallback
-                std.Overflow {} => fallback
+            let parsed = try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed {} => return fallback
+                std.Overflow {} => return fallback
             }
+            if parsed < min_val || parsed > max_val || parsed < -2147483648i64 || parsed > 2147483647i64 {
+                return fallback
+            }
+            return parsed.to_i32()
         }
     }
     fallback
 }
 
-priv fn env_i64(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+priv fn env_i64(name: str, fallback: i64, min_val: i64, max_val: i64) -> i64 needs { std.sys.Env } {
     if std.sys.Env.var(name) is .Some(raw) {
         let trimmed = raw.trim()
         if !trimmed.is_empty() {
-            return try { std.num.parse_i64(trimmed)? } catch {
-                std.Malformed {} => fallback
-                std.Overflow {} => fallback
+            let parsed = try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed {} => return fallback
+                std.Overflow {} => return fallback
             }
+            if parsed < min_val || parsed > max_val {
+                return fallback
+            }
+            return parsed
         }
     }
     fallback
@@ -60,16 +69,36 @@ pub fn load_config() -> Config needs { std.sys.Env, awake.sys.SysMac } {
         last_stop_file: "$cache/last_stop",
         sleep_disabled_file: "$cache/sleepdisabled",
         hook_file: "$home/.config/awake/on-sleep",
-        min_battery: env_i32("AWAKE_MIN_BATTERY", 10i32),
-        min_battery_lid: env_i32("AWAKE_MIN_BATTERY_LID", 10i32),
-        max_batt_temp_lid: env_i32("AWAKE_MAX_BATT_TEMP_LID", 40i32),
-        max_thermal_lid: env_i32("AWAKE_MAX_THERMAL_LID", 1i32),
-        lock_idle_secs: env_i64("AWAKE_LOCK_IDLE", 600i64),
+        min_battery: env_i32("AWAKE_MIN_BATTERY", 10i32, 0i64, 100i64),
+        min_battery_lid: env_i32("AWAKE_MIN_BATTERY_LID", 10i32, 0i64, 100i64),
+        max_batt_temp_lid: env_i32("AWAKE_MAX_BATT_TEMP_LID", 40i32, 0i64, 150i64),
+        max_thermal_lid: env_i32("AWAKE_MAX_THERMAL_LID", 1i32, 0i64, 10i64),
+        lock_idle_secs: env_i64("AWAKE_LOCK_IDLE", 600i64, 0i64, 86400i64),
     }
 }
 
+/// Returns true if `spec` matches `<digits>[s|m|h]` (case-insensitive), even if out of range.
+pub fn is_duration_like(spec: str) -> bool {
+    let raw: [u8] = spec
+    let len = raw.len()
+    if len == 0u64 { return false }
+
+    let last = raw[len - 1u64]
+    let digits_end = if last == 's' || last == 'S' || last == 'm' || last == 'M' || last == 'h' || last == 'H' {
+        len - 1u64
+    } else {
+        len
+    }
+    if digits_end == 0u64 { return false }
+    for i in 0u64..digits_end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
 /// Parses `<digits>[s|m|h]` (case-insensitive; bare digits mean minutes).
-/// Returns `.None` on invalid input or zero.
+/// Returns `.None` on invalid input, zero, or durations exceeding 1 year (31,536,000s).
 pub fn parse_seconds(spec: str) -> Option<i64> {
     let raw: [u8] = spec
     let len = raw.len()
@@ -94,14 +123,16 @@ pub fn parse_seconds(spec: str) -> Option<i64> {
         let b = raw[i]
         if b < '0' || b > '9' { return .None }
     }
-    let num_str = spec[0..digits_end]
+    let num_str: view str = spec[0..digits_end]
     let n = try { std.num.parse_i64(num_str)? } catch {
         std.Malformed {} => return .None
         std.Overflow {} => return .None
     }
     if n <= 0i64 { return .None }
-    if n > (std.i64.MAX / mult) { return .None }
-    .Some(n * mult)
+    if n > (MAX_DURATION_SECS / mult) { return .None }
+    let total = n * mult
+    if total > MAX_DURATION_SECS { return .None }
+    .Some(total)
 }
 
 /// Formats seconds identically to the original `awake` CLI.
@@ -184,8 +215,12 @@ pub fn run_sleep_hook(cfg: Config, mode: str) needs { awake.sys.SysMac } {
 /// When `hyst` is true, applies resume hysteresis (+4% battery floor, -2C temp ceiling).
 pub fn stop_reason(cfg: Config, hyst: bool) -> Option<str> needs { awake.sys.SysMac } {
     let closed = awake.sys.lid_closed()
-    let floor = if closed { cfg.min_battery_lid } else { cfg.min_battery }
-    if hyst { floor += 4i32 }
+    let base_floor = if closed { cfg.min_battery_lid } else { cfg.min_battery }
+    let floor = if hyst {
+        if base_floor > (std.i32.MAX - 4i32) { std.i32.MAX } else { base_floor + 4i32 }
+    } else {
+        base_floor
+    }
 
     let batt = awake.sys.battery_telemetry()
     if batt.has_battery && !batt.on_ac && batt.percent >= 0i32 && batt.percent <= floor {
@@ -195,7 +230,11 @@ pub fn stop_reason(cfg: Config, hyst: bool) -> Option<str> needs { awake.sys.Sys
         return .None
     }
 
-    let temp_limit = cfg.max_batt_temp_lid - (if hyst { 2i32 } else { 0i32 })
+    let temp_limit = if hyst {
+        if cfg.max_batt_temp_lid <= 2i32 { 0i32 } else { cfg.max_batt_temp_lid - 2i32 }
+    } else {
+        cfg.max_batt_temp_lid
+    }
     if batt.temp_c >= 0i32 && batt.temp_c >= temp_limit {
         return .Some("lid closed and battery at ${batt.temp_c}C")
     }

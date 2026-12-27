@@ -7,7 +7,7 @@ Package {
         ]
         macos: Link {
             c_sources: ["sys_mac.m"]
-            c_flags: ["-std=gnu11", "-fobjc-arc", "-O2", "-w"]
+            c_flags: ["-std=gnu11", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["Foundation", "IOKit", "CoreFoundation"]
         }
     }

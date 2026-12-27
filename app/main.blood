@@ -59,7 +59,7 @@ pub struct AppState {
     pub intent_in_flight: bool
     pub last_on: Option<bool>
     pub was_clamshell_closed: bool
-    pub stale_since_secs: i64
+    pub stale_since_ms: Option<i64>
     pub quit_requested: bool
 }
 
@@ -167,17 +167,20 @@ priv fn apply_snapshot(
     }
 
     if snap.is_stale && !is_transitioning(st) {
-        let now = awake.sys.epoch_secs()
-        if st.stale_since_secs == 0i64 {
-            st.stale_since_secs = now
-        } else if (now - st.stale_since_secs) >= 8i64 {
-            st.stale_since_secs = 0i64
-            st.in_flight_ops += 1i32
-            st.in_flight_transitions += 1i32
-            awake_app.bridge.dispatch_job(awake_app.bridge.JOB_SET_AWAKE_OFF, "")
+        let now_ms = awake.sys.monotonic_ms()
+        match st.stale_since_ms {
+            .None => st.stale_since_ms = .Some(now_ms),
+            .Some(since_ms) => {
+                if (now_ms - since_ms) >= 8_000i64 {
+                    st.stale_since_ms = .None
+                    st.in_flight_ops += 1i32
+                    st.in_flight_transitions += 1i32
+                    awake_app.bridge.dispatch_job(awake_app.bridge.JOB_SET_AWAKE_OFF, "")
+                }
+            },
         }
     } else {
-        st.stale_since_secs = 0i64
+        st.stale_since_ms = .None
     }
 
     st.snap = move snap
@@ -187,13 +190,18 @@ priv fn apply_snapshot(
 
 priv fn drain_worker_events(
     mut st: AppState,
-) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+) -> bool needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+    let changed = false
     loop {
         match awake_app.bridge.poll_snapshot() {
-            .Some(payload) => apply_snapshot(mut st, move payload),
+            .Some(payload) => {
+                apply_snapshot(mut st, move payload)
+                changed = true
+            },
             .None => break,
         }
     }
+    changed
 }
 
 priv fn start_set_awake(mut st: AppState, on: bool, duration: str) needs { awake_app.bridge.MacWorkerBridge } {
@@ -208,7 +216,8 @@ priv fn start_set_awake(mut st: AppState, on: bool, duration: str) needs { awake
 
 priv fn drain_mac_cmds(
     mut st: AppState,
-) needs { awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+) -> bool needs { awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+    let changed = false
     loop {
         let cmd = awake_app.bridge.MacUiBridge.poll_cmd()
         if cmd == awake_app.bridge.CMD_NONE { break }
@@ -216,6 +225,7 @@ priv fn drain_mac_cmds(
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_CHECK, "")
         } else if cmd == awake_app.bridge.CMD_DID_WAKE {
             st.last_on = .None
+            changed = true
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_CHECK, "")
         } else if cmd == awake_app.bridge.CMD_WILL_SLEEP {
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_RUN_SLEEP_HOOK, "")
@@ -224,76 +234,104 @@ priv fn drain_mac_cmds(
             st.show_welcome = true
             st.needs_focus_welcome = true
             st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            changed = true
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_CHECK, "")
         } else if cmd == awake_app.bridge.CMD_REFRESH_HIDDEN {
-            st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            let hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            if hidden != st.menu_bar_hidden {
+                st.menu_bar_hidden = hidden
+                changed = true
+            }
         } else if cmd == awake_app.bridge.CMD_SET_ON_INDEF {
             start_set_awake(mut st, true, "")
+            changed = true
         } else if cmd == awake_app.bridge.CMD_SET_ON_30M {
             start_set_awake(mut st, true, "30m")
+            changed = true
         } else if cmd == awake_app.bridge.CMD_SET_ON_1H {
             start_set_awake(mut st, true, "1h")
+            changed = true
         } else if cmd == awake_app.bridge.CMD_SET_ON_2H {
             start_set_awake(mut st, true, "2h")
+            changed = true
         } else if cmd == awake_app.bridge.CMD_SET_ON_4H {
             start_set_awake(mut st, true, "4h")
+            changed = true
         } else if cmd == awake_app.bridge.CMD_SET_OFF {
             start_set_awake(mut st, false, "")
+            changed = true
         } else if cmd == awake_app.bridge.CMD_SETUP_SUDO {
             st.in_flight_ops += 1i32
+            changed = true
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_SETUP_SUDO, "")
         } else if cmd == awake_app.bridge.CMD_INSTALL_CLI {
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_INSTALL_CLI, "")
         } else if cmd == awake_app.bridge.CMD_TOGGLE_LOGIN {
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_TOGGLE_LOGIN, "")
         } else if cmd == awake_app.bridge.CMD_HIDE_MENUBAR {
-            st.menu_bar_hidden = true
+            if !st.menu_bar_hidden {
+                st.menu_bar_hidden = true
+                changed = true
+            }
         } else if cmd == awake_app.bridge.CMD_QUIT {
             st.quit_requested = true
+            changed = true
         }
     }
+    changed
 }
 
 priv fn handle_msg(
     mut st: AppState,
     move msg: Msg,
     wake_r: i32,
-) needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
+) -> bool needs { awake.sys.SysMac, awake_app.bridge.MacWorkerBridge, awake_app.bridge.MacUiBridge } {
     match move msg {
         .WorkerReady => {
             awake_app.bridge.drain_wake(wake_r)
-            drain_mac_cmds(mut st)
-            drain_worker_events(mut st)
+            let cmds_changed = drain_mac_cmds(mut st)
+            let evs_changed = drain_worker_events(mut st)
+            cmds_changed || evs_changed
         },
         .SafetyTick => {
-            st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            let hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
+            let changed = hidden != st.menu_bar_hidden
+            st.menu_bar_hidden = hidden
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_CHECK, "")
+            changed
         },
         .CloseWelcome => {
             st.show_welcome = false
             st.needs_focus_welcome = false
+            true
         },
         .ToggleAwake => {
-            if is_busy(st) { return }
+            if is_busy(st) { return false }
             start_set_awake(mut st, !st.snap.is_on, "")
+            true
         },
         .SetDuration { spec } => {
-            if is_busy(st) { return }
+            if is_busy(st) { return false }
             start_set_awake(mut st, true, spec)
+            true
         },
         .EnableGuard => {
-            if is_busy(st) { return }
+            if is_busy(st) { return false }
             st.in_flight_ops += 1i32
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_SETUP_SUDO, "")
+            true
         },
         .InstallCli => {
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_INSTALL_CLI, "")
+            false
         },
         .ToggleLogin => {
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_TOGGLE_LOGIN, "")
+            false
         },
         .QuitApp => {
             st.quit_requested = true
+            true
         },
     }
 }
@@ -489,6 +527,7 @@ priv fn draw_welcome(st: AppState, mut v: ui.View<Msg>) {
 
     v.col("root", ui.Box { style: st_root, w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(22.0) }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseWelcome)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.QuitApp)
 
         // Header: icon badge + status + live telemetry
         v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }, { mut v =>
@@ -636,6 +675,20 @@ priv fn println_err(s: str) needs { awake_app.bridge.MacWorkerBridge } {
     awake_app.bridge.MacWorkerBridge.write_line(1i32, raw)
 }
 
+priv fn configure_welcome_shell(
+    mut sh: ui.app.Shell<ui.app.Main, Msg>,
+    win_spec: ui.app.WindowSpec,
+    wake_r: i32,
+) {
+    sh.window_with(ui.app.MAIN, "Awake", win_spec)
+    sh.on_close(Msg.CloseWelcome)
+    sh.on_quit(Msg.QuitApp)
+    if wake_r >= 0i32 {
+        sh.fd(wake_r, Msg.WorkerReady)
+    }
+    sh.every("safety-tick", std.time.millis(30_000i64), Msg.SafetyTick)
+}
+
 priv fn run_welcome_window(
     mut st: AppState,
     wake_r: i32,
@@ -668,41 +721,74 @@ priv fn run_welcome_window(
 
     while st.show_welcome && !st.quit_requested && !r.should_exit() {
         awake_app.bridge.drain_wake(wake_r)
-        drain_mac_cmds(mut st)
-        drain_worker_events(mut st)
+        let cmds_changed = drain_mac_cmds(mut st)
+        let evs_changed = drain_worker_events(mut st)
+        if cmds_changed || evs_changed {
+            r.invalidate(ui.app.MAIN)
+        }
         if !st.show_welcome || st.quit_requested {
             break
         }
 
         clean = false
-        r.sh.clear()
-        r.sh.window_with(ui.app.MAIN, "Awake", win_spec)
-        r.sh.on_close(Msg.CloseWelcome)
-        if wake_r >= 0i32 {
-            r.sh.fd(wake_r, Msg.WorkerReady)
-        }
-        r.sh.every("safety-tick", std.time.millis(30_000i64), Msg.SafetyTick)
-        r.reconcile_windows()
-
-        if !r.is_open(ui.app.MAIN) {
-            clean = true
-            break
-        }
-
-        // Keep accessory policy immediately after window creation without flashing an unpainted window.
-        if !revealed_first_draw {
-            awake_app.bridge.MacUiBridge.enforce_accessory_and_front(2i32)
-        } else if st.needs_focus_welcome {
-            awake_app.bridge.MacUiBridge.enforce_accessory_and_front(1i32)
-            st.needs_focus_welcome = false
-        }
-
-        let pump = r.begin_pre_shell()
+        let shell_retries: u8 = 0u8
+        let shell_mode: u8 = 1u8
+        let probe_slot: u64 = 0u64
+        let probe_info = ui.WindowInfo {}
+        let pump = ui.app.TurnPump<Msg>.Done
         loop {
+            if shell_mode != 0u8 {
+                let mode = shell_mode
+                shell_mode = 0u8
+                if mode == 3u8 {
+                    r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info)
+                } else {
+                    r.sh.clear()
+                }
+                configure_welcome_shell(mut r.sh, win_spec, wake_r)
+                if mode == 1u8 {
+                    r.reconcile_windows()
+                    if !r.is_open(ui.app.MAIN) {
+                        clean = true
+                        break
+                    }
+                    // Keep accessory policy immediately after window creation without flashing an unpainted window.
+                    if !revealed_first_draw {
+                        awake_app.bridge.MacUiBridge.enforce_accessory_and_front(2i32)
+                    } else if st.needs_focus_welcome {
+                        awake_app.bridge.MacUiBridge.enforce_accessory_and_front(1i32)
+                        st.needs_focus_welcome = false
+                    }
+                    pump = r.begin_pre_shell()
+                } else if mode == 3u8 {
+                    pump = r.finish_shell_change(probe_slot, probe_info)
+                }
+            }
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
+                    if r.should_exit() || st.quit_requested || !st.show_welcome {
+                        clean = true
+                        break
+                    }
+                    if r.take_shell_dirty() {
+                        if shell_retries < 4u8 {
+                            shell_retries += 1u8
+                            shell_mode = 1u8
+                            pump = .Done
+                            continue
+                        }
+                        r.wake_now()
+                    }
+                    if r.take_shell_then_step() {
+                        let sp = r.begin_step()
+                        if !(sp is .Done) {
+                            pump = move sp
+                            continue
+                        }
+                    }
                     if r.check_quit_after_step() { clean = true; break }
+                    if r.open_count() == 0u64 { r.sample_clock() }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp
@@ -732,19 +818,25 @@ priv fn run_welcome_window(
                 },
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    handle_msg(mut st, move msg, wake_r)
+                    let changed = handle_msg(mut st, move msg, wake_r)
+                    if changed {
+                        r.invalidate(ui.app.MAIN)
+                    }
                     if st.quit_requested || !st.show_welcome {
                         r.request_quit()
                     }
                     pump = r.end_on_any(slot, move sink)
                 },
-                .ShellChange { .. } => {
+                .ShellChange { slot, info } => {
+                    probe_slot = slot
+                    probe_info = info
+                    shell_mode = 3u8
                     pump = .Done
                 },
             }
         }
         clean = true
-        if r.should_exit() || st.quit_requested || !st.show_welcome { break }
+        if !r.is_open(ui.app.MAIN) || r.should_exit() || st.quit_requested || !st.show_welcome { break }
     }
 }
 
@@ -826,36 +918,36 @@ priv fn run_app() -> u8 needs {
         intent_in_flight: init_intent_busy,
         last_on: .Some(init_is_on),
         was_clamshell_closed: init_lid_closed,
-        stale_since_secs: 0i64,
+        stale_since_ms: .None,
         quit_requested: false,
     }
     sync_native_bar(st)
 
-    let last_tick_secs = awake.sys.epoch_secs()
+    let last_tick_ms = awake.sys.monotonic_ms()
 
     // Zero-overhead menu-bar event loop when Welcome window is closed;
     // opens Metal `ui.app.Runner` strictly on demand when Welcome is shown.
     while !st.quit_requested {
         awake_app.bridge.drain_wake(wake_r)
-        drain_mac_cmds(mut st)
-        drain_worker_events(mut st)
+        let _ = drain_mac_cmds(mut st)
+        let _ = drain_worker_events(mut st)
         if st.quit_requested { break }
 
         if st.show_welcome {
             run_welcome_window(mut st, wake_r)
-            last_tick_secs = awake.sys.epoch_secs()
+            last_tick_ms = awake.sys.monotonic_ms()
             continue
         }
 
-        let now_s = awake.sys.epoch_secs()
-        if (now_s - last_tick_secs) >= 30i64 {
-            last_tick_secs = now_s
+        let now_ms = awake.sys.monotonic_ms()
+        if (now_ms - last_tick_ms) >= 30_000i64 {
+            last_tick_ms = now_ms
             st.menu_bar_hidden = awake_app.bridge.MacUiBridge.is_status_item_hidden() != 0i32
             awake_app.bridge.dispatch_job(awake_app.bridge.JOB_CHECK, "")
         }
 
-        let wait_ms = (30i64 - (now_s - last_tick_secs)) * 1000i64
-        let clamped_ms = if wait_ms < 1000i64 { 1000i32 } else if wait_ms > 30_000i64 { 30_000i32 } else { wait_ms.to_i32() }
+        let wait_ms = 30_000i64 - (now_ms - last_tick_ms)
+        let clamped_ms = if wait_ms < 1_000i64 { 1_000i32 } else if wait_ms > 30_000i64 { 30_000i32 } else { wait_ms.to_i32() }
         awake_app.bridge.MacUiBridge.wait_events(clamped_ms)
     }
     0u8

@@ -58,14 +58,15 @@ priv fn cmd_stop(cfg: awake.state.Config, quiet_if_already: bool) needs { std.sy
         }
     }
 
-    awake.state.stop_watcher(cfg)
-    if awake.state.caffeinate_pid(cfg) is .Some(pid) {
-        awake.sys.kill_pid(pid, true)
-    }
+    let active_caff = awake.state.caffeinate_pid(cfg)
     awake.sys.unlink(cfg.pid_file)
     awake.sys.unlink(cfg.paused_file)
     awake.sys.unlink(cfg.until_file)
     awake.sys.unlink(cfg.sleep_disabled_file)
+    awake.state.stop_watcher(cfg)
+    if active_caff is .Some(pid) {
+        awake.sys.kill_pid(pid, true)
+    }
     let _ = awake.state.restore_lid(awake.sys.PmsetPrompt.Interactive)
     awake.sys.reload_control()
     println_out("Sleep restored.")
@@ -244,6 +245,7 @@ priv fn run_watcher_loop(
             }
 
             awake.sys.kqueue_delete_proc(kq, pid)
+            if awake.sys.term_requested() { return }
 
             // If another awake session replaced our pidfile, exit cleanly without touching it.
             let recorded_pid = awake.state.read_pid_file(cfg.pid_file)
@@ -396,8 +398,17 @@ priv fn launch_watcher(
     LaunchResult.Started
 }
 
-priv fn start_idle(cfg: awake.state.Config, secs: i64) -> LaunchResult needs { awake.sys.SysMac } {
-    let end_ts: i64 = if secs > 0i64 { awake.sys.epoch_secs() + secs } else { 0i64 }
+priv fn checked_end_ts(secs: i64) -> Option<i64> needs { awake.sys.SysMac } {
+    if secs <= 0i64 { return .Some(0i64) }
+    let now = awake.sys.epoch_secs()
+    if now < 0i64 || secs > (std.i64.MAX - now) {
+        return .None
+    }
+    .Some(now + secs)
+}
+
+priv fn start_idle(cfg: awake.state.Config, secs: i64, fallback_end_ts: i64) -> LaunchResult needs { awake.sys.SysMac } {
+    let end_ts = checked_end_ts(secs) ?? fallback_end_ts
     awake.state.stop_watcher(cfg)
     if awake.state.caffeinate_pid(cfg) is .Some(old_pid) {
         awake.sys.kill_pid(old_pid, true)
@@ -523,14 +534,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
         let idx: u64 = 0u64
         let secs: i64 = 0i64
-        if idx < args.len() {
-            if awake.state.parse_seconds(args[idx]) is .Some(parsed) {
-                secs = parsed
-                idx += 1u64
+        if idx < args.len() && args[idx] != "--" {
+            match awake.state.parse_seconds(args[idx]) {
+                .Some(parsed) => {
+                    secs = parsed
+                    idx += 1u64
+                },
+                .None => {
+                    if awake.state.is_duration_like(args[idx]) {
+                        std.sys.Stdio.eprintln("Invalid duration: ${args[idx]} (must be between 1s and 1 year).")
+                        return 1u8
+                    }
+                },
             }
         }
         if idx < args.len() && args[idx] == "--" {
             idx += 1u64
+        }
+
+        let .Some(initial_end_ts) = checked_end_ts(secs) else {
+            std.sys.Stdio.eprintln("Duration out of range.")
+            return 1u8
         }
 
         if !awake.state.enable_lid(awake.sys.PmsetPrompt.Interactive) {
@@ -562,7 +586,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 std.sys.Stdio.eprintln("Failed to start caffeinate.")
                 return 1u8
             }
-            let end_ts: i64 = if secs > 0i64 { awake.sys.epoch_secs() + secs } else { 0i64 }
+            let end_ts = checked_end_ts(secs) ?? initial_end_ts
             if launch_watcher(cfg, caff_pid, false, end_ts) is .Failed {
                 awake.sys.kill_pid(caff_pid, true)
                 awake.sys.unlink(cfg.pid_file)
@@ -579,7 +603,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             return ec
         }
 
-        match start_idle(cfg, secs) {
+        match start_idle(cfg, secs, initial_end_ts) {
             .Started => {
                 note_on(cfg, dur_label)
                 0u8

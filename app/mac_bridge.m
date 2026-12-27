@@ -269,6 +269,15 @@ int32_t awake_mac_poll_cmd(void) {
 static void push_snap(const AwakeSnap *snap) {
     if (atomic_load(&g_shutting_down) != 0) return;
     pthread_mutex_lock(&g_snap_mu);
+    if (g_snap_head != g_snap_tail && snap->op_done == AWAKE_OP_DONE_NONE) {
+        int last = (g_snap_tail + SNAP_Q_CAP - 1) % SNAP_Q_CAP;
+        if (g_snap_q[last].op_done == AWAKE_OP_DONE_NONE) {
+            g_snap_q[last] = *snap;
+            pthread_mutex_unlock(&g_snap_mu);
+            signal_global_wake();
+            return;
+        }
+    }
     int next = (g_snap_tail + 1) % SNAP_Q_CAP;
     if (next == g_snap_head) {
         // Drop oldest pure status check if full, keeping op_done intact where possible.
@@ -708,9 +717,9 @@ static bool perform_set_awake_sync(bool turn_on, const char *duration, AwakeSnap
 
 void awake_mac_dispatch_job(int32_t kind, const uint8_t *arg_bytes, uint64_t arg_len) {
     if (atomic_load(&g_shutting_down) != 0) return;
-    NSString *argStr = (arg_bytes && arg_len > 0)
+    NSString *argStr = ((arg_bytes && arg_len > 0)
         ? [[NSString alloc] initWithBytes:arg_bytes length:(NSUInteger)arg_len encoding:NSUTF8StringEncoding]
-        : @"";
+        : nil) ?: @"";
 
     dispatch_async(get_worker_queue(), ^{
         if (atomic_load(&g_shutting_down) != 0) return;
@@ -885,9 +894,9 @@ static void root_domain_callback(void *refcon, io_service_t service, natural_t m
     f.batt_pct = s->batt_pct;
     f.temp_c = s->temp_c;
     self.flags = f;
-    self.remText = s->rem[0] ? [NSString stringWithUTF8String:s->rem] : @"";
-    self.pausedReason = s->paused[0] ? [NSString stringWithUTF8String:s->paused] : @"";
-    self.lastStop = s->last_stop[0] ? [NSString stringWithUTF8String:s->last_stop] : @"";
+    self.remText = (s->rem[0] ? [NSString stringWithUTF8String:s->rem] : nil) ?: @"";
+    self.pausedReason = (s->paused[0] ? [NSString stringWithUTF8String:s->paused] : nil) ?: @"";
+    self.lastStop = (s->last_stop[0] ? [NSString stringWithUTF8String:s->last_stop] : nil) ?: @"";
     [self updateStatusItem];
 }
 
@@ -1260,9 +1269,9 @@ void awake_mac_init(const uint8_t *cache_bytes, uint64_t cache_len, int32_t forc
 
         g_bridge = [[AwakeMacBridge alloc] init];
         g_bridge.forceWelcome = (force_welcome != 0) ? YES : NO;
-        g_bridge.cachePath = (cache_bytes && cache_len > 0)
+        g_bridge.cachePath = ((cache_bytes && cache_len > 0)
             ? [[NSString alloc] initWithBytes:cache_bytes length:(NSUInteger)cache_len encoding:NSUTF8StringEncoding]
-            : @"";
+            : nil) ?: @"";
 
         // Install NSApp.delegate and Apple Event handler BEFORE finishLaunching
         // so cold-launch kAEOpenApplication (login-item check) and kAEReopenApplication are never missed.
@@ -1371,26 +1380,29 @@ void awake_mac_sync_ui(
         f.temp_c = flags_arr[9];
 
         g_bridge.flags = f;
-        g_bridge.remText = (rem_bytes && rem_len > 0)
+        g_bridge.remText = ((rem_bytes && rem_len > 0)
             ? [[NSString alloc] initWithBytes:rem_bytes length:(NSUInteger)rem_len encoding:NSUTF8StringEncoding]
-            : @"";
-        g_bridge.pausedReason = (paused_bytes && paused_len > 0)
+            : nil) ?: @"";
+        g_bridge.pausedReason = ((paused_bytes && paused_len > 0)
             ? [[NSString alloc] initWithBytes:paused_bytes length:(NSUInteger)paused_len encoding:NSUTF8StringEncoding]
-            : @"";
-        g_bridge.lastStop = (last_bytes && last_len > 0)
+            : nil) ?: @"";
+        g_bridge.lastStop = ((last_bytes && last_len > 0)
             ? [[NSString alloc] initWithBytes:last_bytes length:(NSUInteger)last_len encoding:NSUTF8StringEncoding]
-            : @"";
+            : nil) ?: @"";
         [g_bridge updateStatusItem];
     }
 }
 
-// mode: 0 = accessory + reset center flag, 1 = accessory + bring Awake window front, 2 = accessory only
+// mode: 0 = accessory + reset center flag + restore delegate, 1 = accessory + bring Awake window front, 2 = accessory only
 void awake_mac_enforce_accessory_and_front(int32_t mode) {
     @autoreleasepool {
         if (!NSApp) return;
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (mode == 0) {
             g_centered_once = false;
+            if (g_bridge) {
+                NSApp.delegate = g_bridge;
+            }
             return;
         }
         if (mode != 1) {
